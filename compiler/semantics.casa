@@ -86,21 +86,26 @@ impl ValueOrigins {
         other.cleanup self.cleanup.clone merge_origins = self.cleanup
     }
 }
-const CALLABLE_PARAMETER_PREFIX "parameter "
-const CALLABLE_RETURN_PREFIX "return "
-const CALLABLE_CONTRACT "contract "
+
+# A callable can have several possible targets after control flow joins.
+pub enum CallableTarget derives std::Eq std::Hashable std::Clone {
+    Function(std::String)
+    Parameter(std::String)
+    DeferredReturn(i64)
+    Contract
+}
 
 # A return equation retains symbolic call arguments through recursive settlement.
 # Published target sets outlive the equations that established them.
 struct CallableReturnDependency derives std::Clone {
     function_name: std::String
-    arguments:     std::Map[std::String std::Set[std::String]]
+    arguments:     std::Map[std::String std::Set[CallableTarget]]
     return_index:  u64
-    reference:     std::String
+    reference:     i64
 }
 
 struct CallReturnSummary derives std::Clone {
-    callables:       std::List[std::Set[std::String]]
+    callables:       std::List[std::Set[CallableTarget]]
     origins:         std::List[ValueOrigins]
     mutations:       std::Map[Origin ValueOrigins]
     has_raw_storage: bool
@@ -109,7 +114,7 @@ struct CallReturnSummary derives std::Clone {
 impl CallReturnSummary {
     fn new -> CallReturnSummary {
         CallReturnSummary {
-            callables: std::List[std::Set[std::String]]::new
+            callables: std::List[std::Set[CallableTarget]]::new
             origins: std::List[ValueOrigins]::new
             mutations: std::Map[Origin ValueOrigins]::new
             has_raw_storage: false
@@ -145,7 +150,7 @@ struct TypedValue derives std::Clone {
     origins:             ValueOrigins
     loan_spans:          std::Map[Origin std::Option[LoanSpan]]
     is_literal_constant: bool
-    callables:           std::Set[std::String]
+    callables:           std::Set[CallableTarget]
     # Pattern bindings that matched whenever this boolean is true.
     matched_bindings:    std::List[std::String]
 }
@@ -1156,9 +1161,9 @@ impl TypedStack {
         types
     }
 
-    pub fn peek_callables self:$TypedStack -> std::Set[std::String] {
+    pub fn peek_callables self:$TypedStack -> std::Set[CallableTarget] {
         if self.values.is_empty then
-            std::Set[std::String]::new return
+            std::Set[CallableTarget]::new return
         fi
         self.values.length 1 - self
             .values
@@ -1168,7 +1173,7 @@ impl TypedStack {
             .clone
     }
 
-    pub fn set_top_callables self:mut$TypedStack callables:std::Set[std::String] {
+    pub fn set_top_callables self:mut$TypedStack callables:std::Set[CallableTarget] {
         if self.values.is_empty then
             return
         fi
@@ -1181,7 +1186,7 @@ impl TypedStack {
 
     pub fn set_return_callables
         self:mut$TypedStack
-        return_callables:$std::List[std::Set[std::String]]
+        return_callables:$std::List[std::Set[CallableTarget]]
     {
         if self.values.length return_callables.length < then
             return
@@ -1197,7 +1202,7 @@ impl TypedStack {
                 .unwrap
                 .clone = value.callables
             if value.type_value.is_function value.callables.is_empty && then
-                CALLABLE_CONTRACT value.callables.add_str
+                CallableTarget::Contract value.callables.add
             fi
         done
     }
@@ -1420,12 +1425,12 @@ struct OwnershipFlow {
     moved:                   std::List[std::String]
     reported_move_conflicts: std::List[std::String]
     bindings:                std::Map[std::String BindingLoans]
-    callables:               std::Map[std::String std::Set[std::String]]
+    callables:               std::Map[std::String std::Set[CallableTarget]]
 }
 
 impl OwnershipFlow {
     pub fn new -> OwnershipFlow {
-        std::Map[std::String std::Set[std::String]]::new
+        std::Map[std::String std::Set[CallableTarget]]::new
         std::Map[std::String BindingLoans]::new
         std::List[std::String]::new
         std::List[std::String]::new
@@ -1451,7 +1456,7 @@ impl OwnershipFlow {
             fi
         done
         for pair in other.callables.iter do
-            std::Set[std::String]::new = callables
+            std::Set[CallableTarget]::new = callables
             if pair.first self.callables.get std::Option::Some(existing) is then
                 existing.clone = callables
             fi
@@ -2043,7 +2048,7 @@ impl OwnershipChecker {
     pub fn current_ownership_flow
         self:$OwnershipChecker
         scope:$block_scope::BlockScope
-        callables:$std::Map[std::String std::Set[std::String]]
+        callables:$std::Map[std::String std::Set[CallableTarget]]
     -> OwnershipFlow {
         std::List[std::String]::new = moved
         for name in self.moved_owners.iter do
@@ -2065,7 +2070,7 @@ impl OwnershipChecker {
                 pair.second.clone pair.first.clone bindings.set
             fi
         done
-        std::Map[std::String std::Set[std::String]]::new = copied_callables
+        std::Map[std::String std::Set[CallableTarget]]::new = copied_callables
         for pair in callables.iter do
             if pair.first.as_str scope.lookup.is_some then
                 pair.second.clone pair.first.clone copied_callables.set
@@ -2320,7 +2325,7 @@ impl OwnershipChecker {
 struct ReturnState {
     types:                     TypedStack
     has_types:                 bool
-    callables:                 std::List[std::Set[std::String]]
+    callables:                 std::List[std::Set[CallableTarget]]
     origins:                   std::List[ValueOrigins]
     conservative_loop_returns: bool
 }
@@ -2330,7 +2335,7 @@ impl ReturnState {
         ReturnState {
             types: TypedStack::new
             has_types: false
-            callables: std::List[std::Set[std::String]]::new
+            callables: std::List[std::Set[CallableTarget]]::new
             origins: std::List[ValueOrigins]::new
             conservative_loop_returns: false
         }
@@ -2375,8 +2380,8 @@ struct TypeChecker {
     format_enclosing_stacks:    std::List[TypedStack]
     literal_resolutions:        std::Map[i64 common::Type]
     contextual_parameters:      std::List[common::Type]
-    contextual_callables:       std::List[std::Set[std::String]]
-    callable_bindings:          std::Map[std::String std::Set[std::String]]
+    contextual_callables:       std::List[std::Set[CallableTarget]]
+    callable_bindings:          std::Map[std::String std::Set[CallableTarget]]
     mutation_summaries:         std::Map[Origin ValueOrigins]
     has_raw_storage:            bool
     initialized_parameters:     std::Set[std::String]
@@ -2398,7 +2403,7 @@ pub struct FunctionSemantics {
     pub inferred_effect:  common::StackEffect
     pub operations:       std::List[common::Op]
     pub diagnostics:      error::Diagnostics
-    pub return_callables: std::List[std::Set[std::String]]
+    pub return_callables: std::List[std::Set[CallableTarget]]
     pub checked_function: std::Option[common::Function]
 }
 
@@ -2496,8 +2501,8 @@ pub struct SemanticChecks derives std::Clone {
     verified_operations:     std::Set[i64]
     return_summaries:        std::Map[std::String CallReturnSummary]
     callable_dependencies:   std::List[CallableReturnDependency]
-    next_callable_reference: u64
-    resolved_callables:      std::Map[std::String std::Set[std::String]]
+    next_callable_reference: i64
+    resolved_callables:      std::Map[i64 std::Set[CallableTarget]]
     bindings:                binding::BindingStore
     capture_bindings:        std::Map[std::String std::Map[std::String u64]]
     recheck_inputs:          std::Map[std::String FunctionCheckInput]
@@ -2673,11 +2678,15 @@ impl SemanticChecks {
 
     fn resolve_callables
         self:$SemanticChecks
-        callables:$std::Set[std::String]
-    -> std::Set[std::String] {
-        std::Set[std::String]::new = resolved
+        callables:$std::Set[CallableTarget]
+    -> std::Set[CallableTarget] {
+        std::Set[CallableTarget]::new = resolved
         for callable in callables.iter do
-            if callable.as_str self.resolved_callables.get_str std::Option::Some(targets) is then
+            if callable CallableTarget::DeferredReturn(reference) is else
+                callable.clone resolved.add
+                continue
+            fi
+            if reference self.resolved_callables.get std::Option::Some(targets) is then
                 for target in targets.iter do
                     target.clone resolved.add
                 done
@@ -2690,9 +2699,9 @@ impl SemanticChecks {
 
     fn resolve_return_callables
         self:$SemanticChecks
-        returns:$std::List[std::Set[std::String]]
-    -> std::List[std::Set[std::String]] {
-        std::List[std::Set[std::String]]::new = resolved
+        returns:$std::List[std::Set[CallableTarget]]
+    -> std::List[std::Set[CallableTarget]] {
+        std::List[std::Set[CallableTarget]]::new = resolved
         for returned in returns.iter do
             returned self.resolve_callables resolved.push
         done
@@ -2702,20 +2711,20 @@ impl SemanticChecks {
     # Public target facts expose identities. Borrow-contract markers stay in the checked summaries.
     fn resolve_callable_targets
         self:$SemanticChecks
-        returned:$std::List[std::Set[std::String]]
-    -> std::List[std::Set[std::String]] {
+        returned:$std::List[std::Set[CallableTarget]]
+    -> std::List[std::Set[CallableTarget]] {
         returned self.resolve_return_callables = resolved
         for callables in resolved.iter_mut do
-            CALLABLE_CONTRACT callables.remove_str
+            CallableTarget::Contract callables.remove
         done
         resolved
     }
 
     fn resolve_callable_arguments
         self:$SemanticChecks
-        arguments:$std::Map[std::String std::Set[std::String]]
-    -> std::Map[std::String std::Set[std::String]] {
-        std::Map[std::String std::Set[std::String]]::new = resolved
+        arguments:$std::Map[std::String std::Set[CallableTarget]]
+    -> std::Map[std::String std::Set[CallableTarget]] {
+        std::Map[std::String std::Set[CallableTarget]]::new = resolved
         for argument in arguments.iter do
             argument.second self.resolve_callables argument.first.clone resolved.set
         done
@@ -2740,10 +2749,10 @@ impl SemanticChecks {
         facts
     }
 
-    fn has_pending_callables self:$SemanticChecks callables:$std::Set[std::String] -> bool {
+    fn has_pending_callables self:$SemanticChecks callables:$std::Set[CallableTarget] -> bool {
         for callable in callables.iter do
-            if callable.as_str CALLABLE_RETURN_PREFIX str::starts_with then
-                if callable.as_str self.resolved_callables.has_str ! then
+            if callable CallableTarget::DeferredReturn(reference) is then
+                if reference self.resolved_callables.has ! then
                     true return
                 fi
             fi
@@ -2754,24 +2763,23 @@ impl SemanticChecks {
     fn defer_return_callables
         self:mut$SemanticChecks
         function_name:$str
-        arguments:$std::Map[std::String std::Set[std::String]]
+        arguments:$std::Map[std::String std::Set[CallableTarget]]
         return_types:$std::List[common::Type]
-    -> std::List[std::Set[std::String]] {
-        std::List[std::Set[std::String]]::new = returns
+    -> std::List[std::Set[CallableTarget]] {
+        std::List[std::Set[CallableTarget]]::new = returns
         0 = index: u64
         while index return_types.length < do
             if index return_types.get.unwrap TypeChecker::does_type_need_symbolic_origin ! then
-                std::Set[std::String]::new returns.push
+                std::Set[CallableTarget]::new returns.push
                 1 += index
                 continue
             fi
-            self.next_callable_reference = identity
+            self.next_callable_reference = reference
             1 += self.next_callable_reference
-            f"{CALLABLE_RETURN_PREFIX}{identity}" = reference
-            reference.clone index arguments.clone function_name.to_str
+            reference index arguments.clone function_name.to_str
             CallableReturnDependency self.callable_dependencies.push
-            std::Set[std::String]::new = callables
-            reference callables.add
+            std::Set[CallableTarget]::new = callables
+            reference CallableTarget::DeferredReturn callables.add
             callables returns.push
             1 += index
         done
@@ -2781,13 +2789,13 @@ impl SemanticChecks {
     fn evaluate_callable_dependency
         self:$SemanticChecks
         dependency:$CallableReturnDependency
-    -> std::Set[std::String] {
+    -> std::Set[CallableTarget] {
         dependency.function_name.as_str self
             .return_summaries
             .get_str
             .unwrap = summary
         if dependency.return_index summary.callables.length >= then
-            std::Set[std::String]::new return
+            std::Set[CallableTarget]::new return
         fi
         dependency.return_index summary
             .callables
@@ -2798,14 +2806,14 @@ impl SemanticChecks {
 
     fn callables_are_ready
         self:$SemanticChecks
-        callables:$std::Set[std::String]
-        ready:$std::Set[std::String]
+        callables:$std::Set[CallableTarget]
+        ready:$std::Set[i64]
     -> bool {
         for callable in callables.iter do
-            if callable.as_str CALLABLE_RETURN_PREFIX str::starts_with ! then
+            if callable CallableTarget::DeferredReturn(reference) is else
                 continue
             fi
-            if callable.as_str self.resolved_callables.has_str callable ready.has || ! then
+            if reference self.resolved_callables.has reference ready.has || ! then
                 false return
             fi
         done
@@ -2815,7 +2823,7 @@ impl SemanticChecks {
     fn dependency_is_ready
         self:$SemanticChecks
         dependency:$CallableReturnDependency
-        ready:$std::Set[std::String]
+        ready:$std::Set[i64]
     -> bool {
         dependency.function_name.as_str self.return_summaries.get_str match
             std::Option::Some(summary) => {
@@ -2845,12 +2853,12 @@ impl SemanticChecks {
         true
     }
 
-    fn find_ready_callable_dependencies self:$SemanticChecks -> std::Set[std::String] {
+    fn find_ready_callable_dependencies self:$SemanticChecks -> std::Set[i64] {
         # Settle closed groups independently. An unrelated active caller must not
         # withhold a completed group's facts merely because it was visited first.
-        std::Set[std::String]::new = ready
+        std::Set[i64]::new = ready
         for dependency in self.callable_dependencies.iter do
-            dependency.reference.clone ready.add
+            dependency.reference ready.add
         done
         true = changed
         while changed do
@@ -2868,10 +2876,10 @@ impl SemanticChecks {
         ready
     }
 
-    fn solve_return_callables self:mut$SemanticChecks ready:$std::Set[std::String] {
+    fn solve_return_callables self:mut$SemanticChecks ready:$std::Set[i64] {
         for reference in ready.iter do
             if reference self.resolved_callables.has ! then
-                std::Set[std::String]::new reference.clone self.resolved_callables.set
+                std::Set[CallableTarget]::new reference copy self.resolved_callables.set
             fi
         done
         true = changed
@@ -2882,9 +2890,9 @@ impl SemanticChecks {
                     continue
                 fi
                 dependency self.evaluate_callable_dependency = incoming
-                dependency.reference.as_str self
+                dependency.reference self
                     .resolved_callables
-                    .get_str
+                    .get
                     .unwrap = previous
                 previous.clone = merged
                 for target in incoming.iter do
@@ -2893,7 +2901,7 @@ impl SemanticChecks {
                 if previous.length merged.length != then
                     true = changed
                 fi
-                merged dependency.reference.clone self.resolved_callables.set
+                merged dependency.reference self.resolved_callables.set
             done
         done
         for
@@ -3068,7 +3076,7 @@ impl SemanticChecks {
         false std::Map[std::String std::Set[std::String]]::new
         std::Map[std::String FunctionCheckInput]::new
         std::Map[std::String std::Map[std::String u64]]::new binding::BindingStore::new
-        std::Map[std::String std::Set[std::String]]::new
+        std::Map[i64 std::Set[CallableTarget]]::new
         0 std::List[CallableReturnDependency]::new
         std::Map[std::String CallReturnSummary]::new std::Set[i64]::new
         std::Set[std::String]::new std::List[std::String]::new
@@ -3284,14 +3292,14 @@ pub enum SemanticDependency derives std::Clone {
 
 pub struct SemanticBoundCall derives std::Clone {
     pub function_name:      std::String
-    pub argument_callables: std::Map[std::String std::Set[std::String]]
+    pub argument_callables: std::Map[std::String std::Set[CallableTarget]]
 }
 
 pub struct SemanticDefaultMethodCall derives std::Clone {
     pub trait_name:         std::String
     pub method_name:        std::String
     pub stack_effect:       common::StackEffect
-    pub argument_callables: std::Map[std::String std::Set[std::String]]
+    pub argument_callables: std::Map[std::String std::Set[CallableTarget]]
 }
 
 pub fn unsafe_operation_name operation:$common::OpValue -> str {
@@ -3348,8 +3356,8 @@ impl TypeChecker {
         std::Set[std::String]::new # initialized_parameters
         false # has_raw_storage
         std::Map[Origin ValueOrigins]::new # mutation_summaries
-        std::Map[std::String std::Set[std::String]]::new # callable_bindings
-        std::List[std::Set[std::String]]::new # contextual_callables
+        std::Map[std::String std::Set[CallableTarget]]::new # callable_bindings
+        std::List[std::Set[CallableTarget]]::new # contextual_callables
         std::List[common::Type]::new # contextual_parameters
         std::Map[i64 common::Type]::new # literal_resolutions
         std::List[TypedStack]::new # format_enclosing_stacks
@@ -3478,7 +3486,7 @@ impl TypeChecker {
         std::Option[common::Type]::None
     }
 
-    fn stack_peek_callables self:mut$TypeChecker -> std::Set[std::String] {
+    fn stack_peek_callables self:mut$TypeChecker -> std::Set[CallableTarget] {
         if
             self
                 .stack
@@ -3494,7 +3502,7 @@ impl TypeChecker {
                 .unwrap
                 .clone return
         fi
-        std::Set[std::String]::new
+        std::Set[CallableTarget]::new
     }
 }
 
@@ -3955,8 +3963,11 @@ impl TypeChecker {
         false
     }
 
-    fn does_callable_own_captures self:$TypeChecker callable:$str -> bool {
-        if callable self.store.get_function std::Option::Some(function) is then
+    fn does_callable_own_captures self:$TypeChecker callable:$CallableTarget -> bool {
+        if callable CallableTarget::Function(name) is else
+            false return
+        fi
+        if name.as_str self.store.get_function std::Option::Some(function) is then
             function.captures_by_move return
         fi
         false
@@ -3965,7 +3976,7 @@ impl TypeChecker {
     fn does_binding_own_callable_captures self:$TypeChecker name:$str -> bool {
         if name self.callable_bindings.get_str std::Option::Some(callables) is then
             for callable in callables.iter do
-                if callable.as_str self.does_callable_own_captures then
+                if callable self.does_callable_own_captures then
                     true return
                 fi
             done
@@ -4088,9 +4099,9 @@ impl TypeChecker {
     }
 
     pub fn stack_push_type self:mut$TypeChecker type_value:$common::Type {
-        std::Set[std::String]::new = callables
+        std::Set[CallableTarget]::new = callables
         if type_value.is_function then
-            CALLABLE_CONTRACT callables.add_str
+            CallableTarget::Contract callables.add
         fi
         std::List[std::String]::new
         callables
@@ -4166,7 +4177,7 @@ impl TypeChecker {
             fi
         fi
         std::List[std::String]::new
-        std::Set[std::String]::new
+        std::Set[CallableTarget]::new
         false loan_spans origins source binding capability std::Option[Place]::None place
         std::List[LiteralRef]::new self.current_location.clone stack_type
         std::Option[u64]::None TypedValue
@@ -4186,7 +4197,7 @@ impl TypeChecker {
         std::List[LiteralRef]::new = literals
         literal_kind integer_value op.id LiteralRef literals.push
         std::List[std::String]::new
-        std::Set[std::String]::new
+        std::Set[CallableTarget]::new
         true std::Map[Origin std::Option[LoanSpan]]::new
         ValueOrigins::new
         std::Option[i64]::None std::Option[std::String]::None
@@ -4489,7 +4500,7 @@ impl TypeChecker {
                 if self.get_contextual_parameter std::Option::Some(contextual) is then
                     contextual.clone = parameter_type
                 fi
-                std::Set[std::String]::new = parameter_callables
+                std::Set[CallableTarget]::new = parameter_callables
                 if self.parameters.length self.contextual_callables.length < then
                     self.parameters.length self
                         .contextual_callables
@@ -4508,7 +4519,7 @@ impl TypeChecker {
             fi
             self.stack_underflow_message self.report_stack_underflow
             std::List[std::String]::new
-            std::Set[std::String]::new
+            std::Set[CallableTarget]::new
             false std::Map[Origin std::Option[LoanSpan]]::new
             ValueOrigins::new
             std::Option[i64]::None std::Option[std::String]::None
@@ -4559,7 +4570,7 @@ impl TypeChecker {
                 self.literal_resolutions self.diagnostics inferred right.resolve_literals drop
                 inferred common::Parameter::new self.parameters.push
                 std::List[std::String]::new
-                std::Set[std::String]::new
+                std::Set[CallableTarget]::new
                 false std::Map[Origin std::Option[LoanSpan]]::new
                 ValueOrigins::new
                 std::Option[i64]::None std::Option[std::String]::None
@@ -4895,7 +4906,7 @@ impl TypeChecker {
         if return_type.type_var_name std::Option::Some(type_variable) is then
             if type_variable.as_str literal_bindings.get_str std::Option::Some(literals) is then
                 std::List[std::String]::new
-                std::Set[std::String]::new
+                std::Set[CallableTarget]::new
                 false std::Map[Origin std::Option[LoanSpan]]::new
                 ValueOrigins::new
                 std::Option[i64]::None std::Option[std::String]::None
@@ -8575,13 +8586,13 @@ impl TypeChecker {
         if assignment_value common::OpValue::AssignVar(var_name) is then
             self.stack_peek_callables = assigned_callables
             if var_name.as_str self.callable_bindings.get_str std::Option::Some(previous) is then
-                if CALLABLE_CONTRACT previous.has_str then
-                    CALLABLE_CONTRACT assigned_callables.add_str
+                if CallableTarget::Contract previous.has then
+                    CallableTarget::Contract assigned_callables.add
                 fi
             fi
             if op.type_hint std::Option::Some(annotation) is then
                 if annotation is_callable_contract then
-                    CALLABLE_CONTRACT assigned_callables.add_str
+                    CallableTarget::Contract assigned_callables.add
                 fi
             fi
             assigned_callables var_name.clone self.callable_bindings.set
@@ -10529,13 +10540,13 @@ impl TypeChecker {
             expected.clone index self.materialize_pending_lambda_at
             if expected std::Option::Some(return_type) is then
                 if return_type is_callable_contract then
-                    CALLABLE_CONTRACT index self
+                    CallableTarget::Contract index self
                         .stack
                         .values
                         .get_mut
                         .unwrap
                         .callables
-                        .add_str
+                        .add
                 fi
             fi
             1 += index
@@ -11324,16 +11335,12 @@ impl TypeChecker {
         CallReturnSummary::new = executable_summary
         std::Option[common::StackEffect]::None = callable_effect
         for callable in executable_callables.iter do
-            if
-                callable.as_str CALLABLE_PARAMETER_PREFIX str::starts_with
-                callable.as_str CALLABLE_RETURN_PREFIX str::starts_with ||
-                callable.as_str CALLABLE_CONTRACT == ||
-            then
+            if callable CallableTarget::Function(function_name) is else
                 false = precise_callable
                 continue
             fi
             if
-                self.infer_parameters self.checks self.diagnostics self.store callable.as_str
+                self.infer_parameters self.checks self.diagnostics self.store function_name.as_str
                 ensure_checked_function std::Option::Some(checked) is
             then
                 checked.stack_effect.clone = candidate_effect
@@ -11469,7 +11476,7 @@ impl TypeChecker {
             .values
             .get_mut
             .unwrap = pending_value
-        push_name.to_str pending_value.callables.add
+        push_name.to_str CallableTarget::Function pending_value.callables.add
         op.id std::Option::Some = pending_value.source
         push_name.to_str op.id self.pending_lambdas.set
         if function_opt std::Option::Some(enclosing) is then
@@ -11523,8 +11530,8 @@ impl TypeChecker {
             .values
             .get_mut
             .unwrap = function_value
-        std::Set[std::String]::new = function_value.callables
-        push_name.to_str function_value.callables.add
+        std::Set[CallableTarget]::new = function_value.callables
+        push_name.to_str CallableTarget::Function function_value.callables.add
         if closure_origins.live.is_some closure_origins.cleanup.is_some || then
             self
                 .stack
@@ -11576,7 +11583,7 @@ impl TypeChecker {
             return_value self.finish_value_use
             1 += return_index
         done
-        std::List[std::Set[std::String]]::new = returned_callables
+        std::List[std::Set[CallableTarget]]::new = returned_callables
         for
             return_value in self
                 .stack
@@ -13229,7 +13236,7 @@ impl TypeChecker {
         CallStackLayout::ArgumentsOnly method_semantics.stack_effect
         self.bind_stack_callable_arguments
         = method_argument_callables
-        std::List[std::Set[std::String]]::new = method_return_callables
+        std::List[std::Set[CallableTarget]]::new = method_return_callables
         CallReturnSummary::new = method_return_summary
         method_semantics.function_name.clone = fn_name
         if method_kind rules::MethodSemanticsKind::Function is then
@@ -13523,7 +13530,7 @@ fn ensure_checked_function
     end = function
     function checks.begin_function = active
     infer_parameters checks std::Set[std::String]::new
-    std::Map[std::String std::Set[std::String]]::new store active.check = checked
+    std::Map[std::String std::Set[CallableTarget]]::new store active.check = checked
     if checked.is_valid ! then
         diagnostics checks.publish_diagnostics
         std::Option[CheckedFunction]::None return
@@ -13547,7 +13554,7 @@ fn ensure_checked_function
 struct FunctionCheckInput derives std::Clone {
     declaration:        common::Function
     source:             source_body::SourceBody
-    argument_callables: std::Map[std::String std::Set[std::String]]
+    argument_callables: std::Map[std::String std::Set[CallableTarget]]
     active_calls:       std::Set[std::String]
     infer_parameters:   bool
 }
@@ -13561,7 +13568,7 @@ impl ActiveFunction {
     fn check
         self:ActiveFunction
         store:mut$common::SymbolStore
-        argument_callables:$std::Map[std::String std::Set[std::String]]
+        argument_callables:$std::Map[std::String std::Set[CallableTarget]]
         active_calls:std::Set[std::String]
         checks:mut$SemanticChecks
         infer_parameters:bool
@@ -13685,18 +13692,16 @@ pub fn validate_extern_functions store:mut$common::SymbolStore diagnostics:mut$e
 }
 
 fn resolve_returned_callables
-    returned:$std::Set[std::String]
-    arguments:$std::Map[std::String std::Set[std::String]]
--> std::Set[std::String] {
-    std::Set[std::String]::new = resolved
+    returned:$std::Set[CallableTarget]
+    arguments:$std::Map[std::String std::Set[CallableTarget]]
+-> std::Set[CallableTarget] {
+    std::Set[CallableTarget]::new = resolved
     for callable in returned.iter do
-        if callable.as_str CALLABLE_PARAMETER_PREFIX str::starts_with ! then
+        if callable CallableTarget::Parameter(parameter) is else
             callable.clone resolved.add
             continue
         fi
-        CALLABLE_PARAMETER_PREFIX.length = prefix_length
-        callable.as_str prefix_length callable.length prefix_length - str::substring = parameter
-        if parameter.as_str arguments.get_str std::Option::Some(inputs) is then
+        if parameter arguments.get std::Option::Some(inputs) is then
             for input in inputs.iter do
                 input.clone resolved.add
             done
@@ -13710,8 +13715,8 @@ impl TypeChecker {
         self:$TypeChecker
         effect:$common::StackEffect
         layout:$CallStackLayout
-    -> std::Map[std::String std::Set[std::String]] {
-        std::Map[std::String std::Set[std::String]]::new = argument_callables
+    -> std::Map[std::String std::Set[CallableTarget]] {
+        std::Map[std::String std::Set[CallableTarget]]::new = argument_callables
         layout.get_argument_offset = offset
         for parameter in effect.parameters.iter do
             if
@@ -13739,7 +13744,7 @@ impl TypeChecker {
     }
 
     fn has_callable_arguments
-        argument_callables:$std::Map[std::String std::Set[std::String]]
+        argument_callables:$std::Map[std::String std::Set[CallableTarget]]
     -> bool {
         for callables in argument_callables.values.iter do
             if callables.is_empty ! then
@@ -13750,8 +13755,8 @@ impl TypeChecker {
     }
 
     fn merge_return_callables
-        merged:mut$std::List[std::Set[std::String]]
-        incoming:$std::List[std::Set[std::String]]
+        merged:mut$std::List[std::Set[CallableTarget]]
+        incoming:$std::List[std::Set[CallableTarget]]
     {
         if merged.is_empty then
             incoming.clone merged.append
@@ -13823,7 +13828,7 @@ impl TypeChecker {
     fn collect_function_return_summary
         self:mut$TypeChecker
         function_name:$str
-        argument_callables:$std::Map[std::String std::Set[std::String]]
+        argument_callables:$std::Map[std::String std::Set[CallableTarget]]
     -> CallReturnSummary {
         CallReturnSummary::new = summary
         false = pending
@@ -14012,7 +14017,10 @@ impl TypeChecker {
         if value.callables.is_empty then
             false return
         fi
-        for name in value.callables.iter do
+        for target in value.callables.iter do
+            if target CallableTarget::Function(name) is else
+                false return
+            fi
             name self
                 .checks
                 .return_summaries
@@ -14275,25 +14283,21 @@ impl TypeChecker {
 
     fn collect_executable_return_summary
         self:mut$TypeChecker
-        callables:$std::Set[std::String]
+        callables:$std::Set[CallableTarget]
         effect:$common::StackEffect
     -> CallReturnSummary bool {
         CallReturnSummary::new = summary
         callables.is_empty ! = precise
         for callable in callables.iter do
-            if
-                callable.as_str CALLABLE_PARAMETER_PREFIX str::starts_with
-                callable.as_str CALLABLE_RETURN_PREFIX str::starts_with ||
-                callable.as_str CALLABLE_CONTRACT == ||
-            then
+            if callable CallableTarget::Function(function_name) is else
                 false = precise
                 continue
             fi
             effect.clone = argument_effect
-            if callable.as_str self.store.get_function std::Option::Some(function) is then
+            if function_name.as_str self.store.get_function std::Option::Some(function) is then
                 function.stack_effect argument_effect copy_parameter_names
             fi
-            CallStackLayout::CallableOnTop argument_effect callable.as_str self.add_stack_aware_call = returned
+            CallStackLayout::CallableOnTop argument_effect function_name.as_str self.add_stack_aware_call = returned
             if returned.origins.is_empty effect.return_types.is_empty ! && then
                 false = precise
             fi
@@ -14349,7 +14353,7 @@ impl TypeChecker {
         self:mut$TypeChecker
         method:$rules::MethodSemantics
         receiver:$common::Type
-        argument_callables:$std::Map[std::String std::Set[std::String]]
+        argument_callables:$std::Map[std::String std::Set[CallableTarget]]
     {
         method.trait_name.as_str self.add_symbol_dependency
         std::List[std::String]::new = implementations
@@ -14377,8 +14381,8 @@ impl TypeChecker {
     fn collect_default_method_return_callables
         self:mut$TypeChecker
         method:$rules::MethodSemantics
-        argument_callables:$std::Map[std::String std::Set[std::String]]
-    -> std::List[std::Set[std::String]] {
+        argument_callables:$std::Map[std::String std::Set[CallableTarget]]
+    -> std::List[std::Set[CallableTarget]] {
         false = returns_callable
         for
             return_type in method
@@ -14392,7 +14396,7 @@ impl TypeChecker {
             fi
         done
         if returns_callable ! then
-            std::List[std::Set[std::String]]::new return
+            std::List[std::Set[CallableTarget]]::new return
         fi
         std::Option[std::String]::None = template_name
         if
@@ -14415,7 +14419,7 @@ impl TypeChecker {
                 .callables
                 .clone return
         fi
-        std::List[std::Set[std::String]]::new
+        std::List[std::Set[CallableTarget]]::new
     }
 
     fn record_decision_dependencies self:mut$TypeChecker decision:$rules::SemanticFacts {
@@ -15405,7 +15409,7 @@ struct CheckedOperations {
     is_valid:                bool
     inferred_effect:         common::StackEffect
     ordered_facts:           std::List[SemanticDependency]
-    return_callables:        std::List[std::Set[std::String]]
+    return_callables:        std::List[std::Set[CallableTarget]]
     return_origin_summaries: std::List[ValueOrigins]
     mutation_summaries:      std::Map[Origin ValueOrigins]
     has_raw_storage:         bool
@@ -15460,14 +15464,14 @@ impl TypeChecker {
                 true = self.has_raw_storage
             fi
             parameter.typ.clone self.contextual_parameters.push
-            std::Set[std::String]::new = parameter_callables
+            std::Set[CallableTarget]::new = parameter_callables
             if "" parameter.name.as_str != then
                 if parameter.name.as_str self.callable_bindings.get_str std::Option::Some(callables) is then
                     callables.clone = parameter_callables
                 elif
                     parameter.typ TypeChecker::does_type_need_symbolic_origin parameter.typ is_callable_contract ||
                 then
-                    f"{CALLABLE_PARAMETER_PREFIX}{parameter.name}" parameter_callables.add
+                    parameter.name.clone CallableTarget::Parameter parameter_callables.add
                 fi
             fi
             parameter_callables self.contextual_callables.push
@@ -15533,7 +15537,7 @@ impl TypeChecker {
 struct BodyCheckOptions {
     require_empty_final_stack: bool
     infer_parameters:          bool
-    argument_callables:        $std::Map[std::String std::Set[std::String]]
+    argument_callables:        $std::Map[std::String std::Set[CallableTarget]]
 }
 
 fn analyze_ops
@@ -15699,7 +15703,7 @@ fn analyze_ops
         fi
     fi
 
-    std::List[std::Set[std::String]]::new = fallthrough_callables
+    std::List[std::Set[CallableTarget]]::new = fallthrough_callables
     for
         value in checker
             .stack
@@ -15738,7 +15742,7 @@ pub fn check_ops
     SemanticChecks::new = checks
     bodies.clone checks.stage_sources
     store checks.stage_accessors
-    std::Map[std::String std::Set[std::String]]::new = argument_callables
+    std::Map[std::String std::Set[CallableTarget]]::new = argument_callables
     BodyCheckOptions {
         require_empty_final_stack: require_empty_final_stack
         infer_parameters: false
@@ -15793,14 +15797,14 @@ struct AnalyzedFunction {
     inferred_effect:         common::StackEffect
     operations:              std::List[common::Op]
     diagnostics:             error::Diagnostics
-    return_callables:        std::List[std::Set[std::String]]
+    return_callables:        std::List[std::Set[CallableTarget]]
     return_origin_summaries: std::List[ValueOrigins]
 }
 
 fn analyze_function_semantics_in_store
     function:$common::Function
     store:mut$common::SymbolStore
-    argument_callables:$std::Map[std::String std::Set[std::String]]
+    argument_callables:$std::Map[std::String std::Set[CallableTarget]]
     active_calls:std::Set[std::String]
     checks:mut$SemanticChecks
     infer_parameters:bool
@@ -15847,14 +15851,14 @@ pub fn analyze_function_semantics
     bodies:$std::Map[std::String source_body::SourceBody]
 -> FunctionSemantics {
     bodies store SemanticSession::new = session
-    std::Map[std::String std::Set[std::String]]::new = argument_callables
+    std::Map[std::String std::Set[CallableTarget]]::new = argument_callables
     true argument_callables session function analyze_function_semantics_in_session_mode
 }
 
 fn analyze_function_semantics_in_session_mode
     function:$common::Function
     session:mut$SemanticSession
-    argument_callables:$std::Map[std::String std::Set[std::String]]
+    argument_callables:$std::Map[std::String std::Set[CallableTarget]]
     infer_parameters:bool
 -> FunctionSemantics {
     std::Set[std::String]::new = active_calls
@@ -15877,7 +15881,7 @@ pub fn analyze_declared_function_semantics
     bodies:$std::Map[std::String source_body::SourceBody]
 -> FunctionSemantics {
     bodies store SemanticSession::new = session
-    std::Map[std::String std::Set[std::String]]::new = argument_callables
+    std::Map[std::String std::Set[CallableTarget]]::new = argument_callables
     false argument_callables session function analyze_function_semantics_in_session_mode
 }
 
@@ -15901,7 +15905,7 @@ pub struct RootSemantics {
     pub inferred_effect:  common::StackEffect
     pub diagnostics:      error::Diagnostics
     pub ordered_facts:    std::List[SemanticDependency]
-    pub return_callables: std::List[std::Set[std::String]]
+    pub return_callables: std::List[std::Set[CallableTarget]]
 }
 
 pub fn analyze_source_root_semantics
@@ -15911,7 +15915,7 @@ pub fn analyze_source_root_semantics
     body_builder::Builder::new = checked_ops
     std::Option[common::Function]::None = function_opt
     error::Diagnostics::new = diagnostics
-    std::Map[std::String std::Set[std::String]]::new = argument_callables
+    std::Map[std::String std::Set[CallableTarget]]::new = argument_callables
     BodyCheckOptions {
         require_empty_final_stack: true
         infer_parameters: false
@@ -16426,12 +16430,15 @@ impl TypeChecker {
             std::Option::Some(value) => value
             std::Option::None => std::Option[std::String]::None return
         end = callables
-        if CALLABLE_CONTRACT callables.has_str then
+        if CallableTarget::Contract callables.has then
             "Borrow sources: conservative (explicit fn contract)".to_str std::Option::Some return
         fi
         std::String::new = description
         for callable in callables.iter do
-            callable.as_str self.store.get_function match
+            if callable CallableTarget::Function(function_name) is else
+                continue
+            fi
+            function_name.as_str self.store.get_function match
                 std::Option::Some(value) => value
                 std::Option::None => continue
             end = function
@@ -17055,7 +17062,7 @@ fn check_function_body
     declaration:common::Function
     source:source_body::SourceBody
     store:mut$common::SymbolStore
-    argument_callables:$std::Map[std::String std::Set[std::String]]
+    argument_callables:$std::Map[std::String std::Set[CallableTarget]]
     active_calls:std::Set[std::String]
     checks:mut$SemanticChecks
     infer_parameters:bool
@@ -17139,10 +17146,7 @@ impl TypedValue {
     -> bool std::Option[std::List[Origin]] {
         self.callables.is_empty ! = deferred_captures
         for target in self.callables.iter do
-            if target.as_str CALLABLE_PARAMETER_PREFIX str::starts_with then
-                CALLABLE_PARAMETER_PREFIX.length = prefix_length
-                target.as_str prefix_length target.length prefix_length - str::substring
-                = parameter_name
+            if target CallableTarget::Parameter(parameter_name) is then
                 true false OriginKind::CallableCaptures parameter_name.as_str Place::new Origin
                 destinations append_origin = destinations
             else
