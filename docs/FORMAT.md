@@ -87,6 +87,9 @@ signature wraps. A block that contains a comment is not empty.
 - Consecutive `import` statements are grouped **without** blank lines.
 - Inside a freeform composition, preserve at most **1 author-supplied blank
   line**.
+- In longer functions, use a blank line to separate distinct operations.
+  Add a comment when the order matters or a step must preserve an invariant
+  that the code does not make clear.
 
 ```casa
 import "std"
