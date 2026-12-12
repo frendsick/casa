@@ -1378,6 +1378,25 @@ impl TypedValue {
         places
     }
 
+    # Only the argument's own reborrow follows its destination access.
+    # Shared loans carried in the payload must stay shared.
+    fn set_reborrow_access
+        self:$TypedValue
+        origins:mut$std::Option[std::List[Origin]]
+        exclusive:bool
+    {
+        if origins std::Option::Some(items) is else
+            return
+        fi
+        for source in items.iter_mut do
+            if source.kind OriginKind::LocalReborrow(_) is then
+                if self.get_borrow_places source.place.is_in then
+                    exclusive = source.exclusive
+                fi
+            fi
+        done
+    }
+
     pub fn same_place self:$TypedValue other:$TypedValue -> bool {
         other.place self.place same_optional_place
     }
@@ -2209,32 +2228,6 @@ impl OwnershipChecker {
         std::Option::None
     }
 
-    # A pending exclusive result suspends its source alias even when the
-    # next call asks for shared access. Keep shared payload loans shared.
-    fn find_stacked_origin
-        self:$OwnershipChecker
-        value:$TypedValue
-        place:$Place
-        exclusive:bool
-    -> std::Option[$Origin] {
-        if
-            value
-                .origins
-                .live
-                .is_none
-        then
-            std::Option::None return
-        fi
-        if exclusive ! value.type_value.is_exclusive_borrow && value.place.is_none && then
-            if true place value.origins.live self.find_conflicting_origin std::Option::Some(origin) is then
-                if origin.kind OriginKind::LocalReborrow(_) is then
-                    origin std::Option::Some return
-                fi
-            fi
-        fi
-        exclusive place value.origins.live self.find_conflicting_origin
-    }
-
     # A returned borrow can have origins but no place. Check each argument's
     # access against the other's loans. Two results may share a source and
     # still be disjoint, as in a call to split (ADR-0107).
@@ -2258,7 +2251,10 @@ impl OwnershipChecker {
                 continue
             fi
             if
-                first.typ.is_exclusive_borrow place second.value self.find_stacked_origin std::Option::Some(origin) is
+                first.typ.is_exclusive_borrow place second
+                    .value
+                    .origins
+                    .live self.find_conflicting_origin std::Option::Some(origin) is
             then
                 std::Pair { first: place.clone second: origin.place.clone } std::Option::Some return
             fi
@@ -2268,7 +2264,10 @@ impl OwnershipChecker {
         fi
         for place in second_places.iter do
             if
-                second.typ.is_exclusive_borrow place first.value self.find_stacked_origin std::Option::Some(origin) is
+                second.typ.is_exclusive_borrow place first
+                    .value
+                    .origins
+                    .live self.find_conflicting_origin std::Option::Some(origin) is
             then
                 std::Pair { first: origin.place.clone second: place.clone } std::Option::Some return
             fi
@@ -2283,7 +2282,7 @@ impl OwnershipChecker {
         place:$Place
         exclusive:bool
     -> std::Option[LoanConflict] {
-        if exclusive place value self.find_stacked_origin std::Option::Some(origin) is then
+        if exclusive place value.origins.live self.find_conflicting_origin std::Option::Some(origin) is then
             origin.clone std::Option::Some value self.make_stacked_loan_conflict std::Option::Some return
         fi
         std::Option[LoanConflict]::None
@@ -5829,14 +5828,15 @@ impl TypeChecker {
         message std::Option::Some
     }
 
-    fn report_call_borrow_conflict
+    fn report_call_borrow_conflicts
         self:mut$TypeChecker
         effect:$common::StackEffect
         bindings:mut$std::Map[std::String common::Type]
         operation:$StackOperation
-    -> bool {
+    -> std::Set[ParameterIndex] {
+        std::Set[ParameterIndex]::new = reported
         if 2 effect.parameters.length > then
-            false return
+            reported return
         fi
         self
             .stack
@@ -5874,8 +5874,8 @@ impl TypeChecker {
                         .values
                         .get
                         .unwrap = second_value
-                    1 += second_index
                     if second_type.is_borrow ! then
+                        1 += second_index
                         continue
                     fi
                     CallBorrowOperand {
@@ -5885,19 +5885,22 @@ impl TypeChecker {
                     } = second
                     if operation second first self.call_borrow_conflict_message std::Option::Some(message) is then
                         self.current_location message common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
-                        true return
+                        first_index ParameterIndex reported.add
+                        second_index ParameterIndex reported.add
                     fi
+                    1 += second_index
                 done
             fi
             1 += first_index
         done
-        false
+        reported
     }
 
-    pub fn check_live_borrow_conflicts
+    fn check_live_borrow_conflicts
         self:mut$TypeChecker
         effect:$common::StackEffect
         bindings:mut$std::Map[std::String common::Type]
+        reported:$std::Set[ParameterIndex]
     {
         self
             .stack
@@ -5916,7 +5919,7 @@ impl TypeChecker {
                 .unwrap
                 .typ = declared_parameter_type: $common::Type
             bindings declared_parameter_type.substitute = parameter_type
-            if parameter_type.is_borrow then
+            if parameter_type.is_borrow index ParameterIndex reported.has ! && then
                 depth 1 - index - self
                     .stack
                     .values
@@ -7264,9 +7267,8 @@ impl TypeChecker {
             fi = exclusive_mode
             shared_mode bindings effect self.collect_call_origins = shared_origins
             exclusive_mode bindings effect self.collect_call_origins = exclusive_origins
-            if operation bindings effect self.report_call_borrow_conflict ! then
-                bindings effect self.check_live_borrow_conflicts
-            fi
+            operation bindings effect self.report_call_borrow_conflicts = reported
+            reported bindings effect self.check_live_borrow_conflicts
         elif returns_borrow then
             CallOriginMode::Shared bindings effect self.collect_call_origins = shared_origins
             CallOriginMode::Exclusive bindings effect self.collect_call_origins
@@ -8587,7 +8589,7 @@ impl TypeChecker {
         is_parameter_initialization function_opt typ name self.assignment_origins = live
         if is_parameter_initialization ! typ.is_exclusive_borrow && then
             if name self.scope.is_temporary ! live.is_some && then
-                false false assignment_id OriginKind::LocalReborrow name Place::new Origin = alias
+                false true assignment_id OriginKind::LocalReborrow name Place::new Origin = alias
                 alias live append_origin = live
             fi
         fi
@@ -8623,6 +8625,9 @@ impl TypeChecker {
                 .origins
                 .live
                 .clone = origins
+            if typ.is_shared_borrow then
+                false origins value.set_reborrow_access
+            fi
             if
                 origins.is_none value needs_storage_origin ||
                 typ.is_borrow value.capability ValueCapability::Owned is ! || &&
@@ -14316,6 +14321,9 @@ impl TypeChecker {
             _ => {
                 # Borrow the input storage without strengthening loans carried inside it.
                 dependency.exclusive false value.origins.live resolved TypeChecker::merge_dependency_origins = resolved
+                if dependency.exclusive then
+                    true resolved value.set_reborrow_access
+                fi
                 if
                     value
                         .origins
