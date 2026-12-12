@@ -7,6 +7,7 @@ import "os" as os
 import "parser" as parser
 import "pattern" as pattern
 import "common" as common
+import "block_scope" as block_scope
 import "constant_eval" as constant_eval
 import "error" as error
 import "lexer" as lexer
@@ -6087,42 +6088,108 @@ pub fn parse_root_with_imports
 }
 
 # resolve_identifiers - post-parse pass
-# The binding an operation reads or assigns through, when it can be a capture.
-fn get_capture_candidate op:$common::Op -> std::Option[std::String] {
-    op.value match
-        common::OpValue::Identifier(name) => name.clone std::Option::Some
-        common::OpValue::AssignVar(target) |
-        common::OpValue::AssignYield(target) |
-        common::OpValue::AssignInc(target) |
-        common::OpValue::AssignDec(target) => {
-            target.as_str "." str::split.unwrap = target_parts
-            if target_parts.length 1 > then
-                0 target_parts
-                    .get
-                    .unwrap
-                    .clone std::Option::Some
-            else
-                std::Option[std::String]::None
-            fi
-        }
-        _ => std::Option[std::String]::None
-    end
-}
-
 fn add_capture variable:$common::Variable lambda_function:mut$common::Function {
     if variable.name.as_str lambda_function.captures common::variable_list_contains ! then
         variable.clone lambda_function.captures.push
     fi
 }
 
-pub fn gather_captures
+fn bind_capture_pattern value:$common::PatternValue locals:mut$block_scope::BlockScope {
+    for binding in value pattern::collect_bindings.iter do
+        binding.origin binding.name.as_str locals.bind drop
+    done
+}
+
+fn gather_operation_captures
     store:$common::SymbolStore
     lambda_function:mut$common::Function
     function:$common::Function
     operations:$std::List[common::Op]
+    locals:mut$block_scope::BlockScope
 {
+    # A branch with no `then` keeps the condition bindings after `fi` (ADR-0184).
+    std::List[std::Option[std::List[std::String]]]::new = early_exits
     for op in operations.iter do
-        if op get_capture_candidate std::Option::Some(name) is else
+        op.value match
+            common::OpValue::PushArray(items) | common::OpValue::ExprGroup(items) => {
+                locals items function lambda_function store gather_operation_captures
+                continue
+            }
+            common::OpValue::IfStart => {
+                std::List[std::String]::new std::Option::Some early_exits.push
+                locals.enter
+                continue
+            }
+            common::OpValue::IfCondition => {
+                early_exits.pop drop
+                std::Option[std::List[std::String]]::None early_exits.push
+                continue
+            }
+            common::OpValue::IfElse | common::OpValue::IfElif => {
+                if early_exits.pop std::Option::Some(std::Option::Some(_)) is then
+                    locals.current_names std::Option::Some early_exits.push
+                else
+                    std::Option[std::List[std::String]]::None early_exits.push
+                fi
+                locals.exit
+                locals.enter
+                continue
+            }
+            common::OpValue::IfEnd => {
+                locals.exit
+                if early_exits.pop std::Option::Some(std::Option::Some(names)) is then
+                    for name in names.iter do
+                        common::StorageOrigin::Source name.as_str locals.assign
+                    done
+                fi
+                continue
+            }
+            common::OpValue::WhileStart | common::OpValue::MatchStart |
+            common::OpValue::FstringExprStart => {
+                locals.enter
+                continue
+            }
+            common::OpValue::MatchArm(arm) => {
+                locals.exit
+                locals.enter
+                locals arm.pattern_value bind_capture_pattern
+                if arm.guard_ops.is_empty ! then
+                    locals.enter
+                    locals arm.guard_ops function lambda_function store gather_operation_captures
+                    locals.exit
+                fi
+                continue
+            }
+            common::OpValue::IsCheck(variant) => {
+                for child in variant.bindings.iter do
+                    locals child bind_capture_pattern
+                done
+                continue
+            }
+            common::OpValue::WhileEnd |
+            common::OpValue::MatchEnd | common::OpValue::FstringExprEnd => {
+                locals.exit
+                continue
+            }
+            common::OpValue::Identifier(identifier) => identifier.clone
+            common::OpValue::AssignVar(target) |
+            common::OpValue::AssignYield(target) |
+            common::OpValue::AssignInc(target) |
+            common::OpValue::AssignDec(target) => {
+                if target.as_str "." str::find std::Option::Some(dot) is then
+                    target.as_str 0 dot str::substring
+                elif op.value common::OpValue::AssignInc is op.value common::OpValue::AssignDec is || then
+                    target.clone
+                else
+                    # A plain assignment before the first read binds a local.
+                    # An earlier capture stays in the closure record.
+                    common::StorageOrigin::Source target.as_str locals.assign
+                    continue
+                fi
+            }
+            _ => continue
+        end = name
+        if name.as_str locals.has_binding then
             continue
         fi
         if
@@ -6146,6 +6213,15 @@ pub fn gather_captures
             lambda_function root_variable add_capture
         fi
     done
+}
+
+pub fn gather_captures
+    store:$common::SymbolStore
+    lambda_function:mut$common::Function
+    function:$common::Function
+    operations:$std::List[common::Op]
+{
+    block_scope::BlockScope::new operations function lambda_function store gather_operation_captures
 
     # Constant parameters stay in scope inside a closure. A call in the body
     # may forward one, and the typechecker adds that read after captures are
