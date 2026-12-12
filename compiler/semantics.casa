@@ -2003,6 +2003,28 @@ struct AggregateInput {
 
 impl AggregateInput {
     fn as_operand self:$AggregateInput -> BorrowOperand { self.value self.typ BorrowOperand }
+
+    fn borrows_directly self:$AggregateInput place:$Place -> bool {
+        if self.typ.is_borrow ! then
+            false return
+        fi
+        if self.value.place std::Option::Some(direct) is then
+            if direct place.overlaps then
+                true return
+            fi
+        fi
+        for
+            alias in self
+                .value
+                .borrow_aliases
+                .iter
+        do
+            if alias place.overlaps then
+                true return
+            fi
+        done
+        false
+    }
 }
 
 struct BorrowOperand {
@@ -2469,6 +2491,26 @@ impl OwnershipChecker {
                     second: place.clone
                     both_exclusive: origin.exclusive second.typ.is_exclusive_borrow &&
                 } std::Option::Some return
+            fi
+        done
+        std::Option::None
+    }
+
+    # The ordinary move check sees the remaining stack. Earlier constructor
+    # inputs have already left it, but their direct and stored loans stay live.
+    fn find_aggregate_move_conflict
+        self:$OwnershipChecker
+        place:$Place
+        inputs:$std::List[AggregateInput]
+    -> std::Option[LoanConflict] {
+        for input in inputs.iter do
+            if place input.borrows_directly then
+                std::Option[Origin]::None input.value self.make_stacked_loan_conflict
+                std::Option::Some return
+            fi
+            true place input.value self.find_value_origin_conflict = conflict
+            if conflict.is_some then
+                conflict return
             fi
         done
         std::Option::None
@@ -5007,6 +5049,11 @@ impl TypeChecker {
         true
     }
 
+    fn report_borrowed_move self:mut$TypeChecker name:$str conflict:$LoanConflict {
+        conflict f"Cannot move {name self.format_owner} while it is borrowed" self.report_loan_conflict
+        name self.ownership.record_move_conflict
+    }
+
     pub fn consume_value self:mut$TypeChecker value:$TypedValue {
         if value.capability ValueCapability::Owned is ! then
             value self.clone_hint = hint
@@ -5035,8 +5082,7 @@ impl TypeChecker {
                     .values
                     .length name.as_str Place::new self.find_conflicting_loan std::Option::Some(conflict) is
             then
-                conflict f"Cannot move {name.as_str self.format_owner} while it is borrowed" self.report_loan_conflict
-                name.as_str self.ownership.record_move_conflict
+                conflict name.as_str self.report_borrowed_move
                 return
             fi
             name.as_str self.current_location self.ownership.record_owner_move
@@ -13503,6 +13549,18 @@ impl TypeChecker {
         if self.store resolved_expected expected hides_callable_storage_borrow then
             self.current_location "Generic callback field hides a borrowed result in a type parameter"
             common::ErrorKind::TypeMismatch self.diagnostics.record_error
+        fi
+        if
+            resolved_expected.is_borrow ! value.binding.is_some &&
+            value.place std::Option::Some(place) is &&
+        then
+            if
+                inputs place self.ownership.find_aggregate_move_conflict
+                std::Option::Some(conflict) is
+            then
+                conflict place.binding.as_str self.report_borrowed_move
+                return
+            fi
         fi
         value resolved_expected self.expect_value_type
         if
