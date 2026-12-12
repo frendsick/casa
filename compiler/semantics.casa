@@ -215,8 +215,19 @@ impl Place {
         projected
     }
 
-    fn format self:$Place -> std::String {
-        self.binding.clone = name
+    fn format_local_owner self:$Place scope:$block_scope::BlockScope -> std::String {
+        if self.binding.as_str scope.is_temporary then
+            "a temporary owner".to_str return
+        fi
+        f"local owner `{scope self.format}`"
+    }
+
+    fn format self:$Place scope:$block_scope::BlockScope -> std::String {
+        if self.binding.as_str scope.is_temporary then
+            "<temporary>".to_str
+        else
+            self.binding.clone
+        fi = name
         for field in self.fields.iter do
             "." name.append
             field.as_str name.append
@@ -1358,7 +1369,7 @@ struct BindingLoans derives std::Clone {
 }
 
 impl BindingLoans {
-    fn format_sources self:$BindingLoans -> std::String {
+    fn format_sources self:$BindingLoans scope:$block_scope::BlockScope -> std::String {
         std::List[std::String]::new = sources
         if self.origins.live std::Option::Some(origins) is then
             for origin in origins.iter do
@@ -1366,6 +1377,9 @@ impl BindingLoans {
                     .place
                     .binding
                     .as_str = source
+                if source scope.is_temporary then
+                    continue
+                fi
                 if source sources common::string_list_contains ! then
                     source.to_str sources.push
                 fi
@@ -1936,11 +1950,15 @@ impl OwnershipChecker {
         remaining = self.owner_events
     }
 
-    fn describe_loan self:$OwnershipChecker conflict:$LoanConflict -> std::String {
+    fn describe_loan
+        self:$OwnershipChecker
+        conflict:$LoanConflict
+        scope:$block_scope::BlockScope
+    -> std::String {
         "loan starts here".to_str = explanation
         if conflict.binding std::Option::Some(name) is then
             if name.as_str self.binding_loans.get_str std::Option::Some(loans) is then
-                loans.format_sources = sources
+                scope loans.format_sources = sources
                 if sources.is_empty ! then
                     f" (borrow sources: {sources})".as_str explanation.append
                 fi
@@ -1985,36 +2003,6 @@ impl OwnershipChecker {
         error::CasaError::new = diagnostic
         if name self.move_locations.get_str std::Option::Some(moved_at) is then
             moved_at.clone f"`{name}` moved here" error::CasaNote diagnostic.notes.push
-        fi
-        diagnostic diagnostics.push_error
-    }
-
-    fn report_loan_conflict
-        self:$OwnershipChecker
-        diagnostics:mut$error::Diagnostics
-        current_location:$common::Location
-        message:std::String
-        conflict:$LoanConflict
-    {
-        current_location.clone message common::ErrorKind::InvalidVariable error::CasaError::new
-        = diagnostic
-        if conflict.origin std::Option::Some(location) is then
-            if location.has_source then
-                conflict self.describe_loan = explanation
-                location.clone explanation error::CasaNote = note
-                note diagnostic.notes.push
-            fi
-        fi
-        if conflict.later_use std::Option::Some(location) is then
-            if location.has_source then
-                if conflict.binding std::Option::Some(binding) is then
-                    f"later use of `{binding}` keeps this loan active"
-                else
-                    "later use keeps this loan active".to_str
-                fi = note_message
-                location.clone note_message error::CasaNote = note
-                note diagnostic.notes.push
-            fi
         fi
         diagnostic diagnostics.push_error
     }
@@ -4079,6 +4067,38 @@ impl TypeChecker {
         self.scope typ name op self.ownership.record_assignment
     }
 
+    fn format_owner self:$TypeChecker name:$str -> std::String {
+        if name self.scope.is_temporary then
+            "a temporary owner".to_str return
+        fi
+        f"owner `{name}`"
+    }
+
+    fn report_loan_conflict self:mut$TypeChecker message:std::String conflict:$LoanConflict {
+        self.current_location.clone message common::ErrorKind::InvalidVariable error::CasaError::new
+        = diagnostic
+        if conflict.origin std::Option::Some(location) is then
+            if location.has_source then
+                self.scope conflict self.ownership.describe_loan = explanation
+                location.clone explanation error::CasaNote = note
+                note diagnostic.notes.push
+            fi
+        fi
+        if conflict.later_use std::Option::Some(location) is then
+            if location.has_source then
+                "later use keeps this loan active".to_str = note_message
+                if conflict.binding std::Option::Some(binding) is then
+                    if binding.as_str self.scope.is_temporary ! then
+                        f"later use of `{binding}` keeps this loan active" = note_message
+                    fi
+                fi
+                location.clone note_message error::CasaNote = note
+                note diagnostic.notes.push
+            fi
+        fi
+        diagnostic self.diagnostics.push_error
+    }
+
     fn validate_owner_cleanups
         self:mut$TypeChecker
         op:mut$common::Op
@@ -4104,8 +4124,8 @@ impl TypeChecker {
                         .length event.name.as_str Place::new
                     self.find_conflicting_loan_except std::Option::Some(conflict) is
                 then
-                    conflict f"Cannot destroy owner `{event.name}` while it is borrowed"
-                    self.current_location self.diagnostics self.ownership.report_loan_conflict
+                    conflict f"Cannot destroy {event.name.as_str self.format_owner} while it is borrowed"
+                    self.report_loan_conflict
                     event.name.as_str self.ownership.record_move_conflict
                 fi
             fi
@@ -4312,9 +4332,9 @@ impl TypeChecker {
         self.format_expectation_context = context
         if value.place std::Option::Some(place) is then
             if "" context.as_str != then
-                f"Cannot pass borrowed `{place.format}` to consuming {context}"
+                f"Cannot pass borrowed `{self.scope place.format}` to consuming {context}"
             else
-                f"Cannot move borrowed value `{place.format}`"
+                f"Cannot move borrowed value `{self.scope place.format}`"
             fi
         else
             if "" context.as_str != then
@@ -4396,7 +4416,7 @@ impl TypeChecker {
                 .file
                 .as_str value.type_value self.store.format_type_for_source = type_name
             if value.place std::Option::Some(place) is then
-                self.current_location f"Cannot move borrowed value `{place.format}` of type `{type_name}`{hint}"
+                self.current_location f"Cannot move borrowed value `{self.scope place.format}` of type `{type_name}`{hint}"
                 common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
             else
                 self.current_location f"Cannot move a borrowed value of type `{type_name}`{hint}"
@@ -4415,7 +4435,7 @@ impl TypeChecker {
                     .values
                     .length name.as_str Place::new self.find_conflicting_loan std::Option::Some(conflict) is
             then
-                conflict f"Cannot move owner `{name}` while it is borrowed" self.current_location self.diagnostics self.ownership.report_loan_conflict
+                conflict f"Cannot move {name.as_str self.format_owner} while it is borrowed" self.report_loan_conflict
                 name.as_str self.ownership.record_move_conflict
                 return
             fi
@@ -5407,13 +5427,13 @@ impl TypeChecker {
                     return
                 fi
                 if first_name second_name.eq first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow && && then
-                    f"Cannot borrow `{first_name.format}` exclusively more than once in one call"
+                    f"Cannot borrow `{self.scope first_name.format}` exclusively more than once in one call"
                 elif first_name second_name.eq then
-                    f"Cannot borrow `{first_name.format}` exclusively while it is also borrowed in the same call"
+                    f"Cannot borrow `{self.scope first_name.format}` exclusively while it is also borrowed in the same call"
                 elif first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow && then
-                    f"Cannot borrow overlapping places `{first_name.format}` and `{second_name.format}` exclusively in one call"
+                    f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` exclusively in one call"
                 else
-                    f"Cannot borrow overlapping places `{first_name.format}` and `{second_name.format}` while one is exclusive"
+                    f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` while one is exclusive"
                 fi = message
                 if
                     "" first
@@ -6153,9 +6173,9 @@ impl TypeChecker {
         emitted_ops:mut$std::List[common::Op]
         function_opt:mut$std::Option[common::Function]
     {
-        false name self.scope.assign
+        common::StorageOrigin::Temporary name self.scope.assign
         typ name self.scope.set_type drop
-        typ.clone name.to_str common::Variable = variable
+        typ.clone name.to_str common::StorageOrigin::Temporary common::Variable = variable
         if function_opt std::Option::Some(function) is then
             variable function.variables.push
         else
@@ -6217,11 +6237,11 @@ impl TypeChecker {
                     .has_str !
             then
                 common::SHARED_BORROW_TYPE value.type_value.clone common::apply_borrow_type = binding_type
-                std::Option[u64]::None name.clone binding_type.clone block_scope::ScopedBinding name.clone self
+                std::Option[u64]::None name.clone binding_type.clone common::StorageOrigin::Temporary block_scope::ScopedBinding name.clone self
                     .scope
                     .function_bindings
                     .set
-                binding_type name.clone common::Variable = variable
+                binding_type name.clone common::StorageOrigin::Temporary common::Variable = variable
                 if function_opt std::Option::Some(function) is then
                     variable function.variables.push
                 else
@@ -6283,7 +6303,7 @@ impl TypeChecker {
                 common::OpValue::OwnerCleanup op common::Op::set_value
                 return
             fi
-            false binding.name.as_str self.scope.assign
+            common::StorageOrigin::Temporary binding.name.as_str self.scope.assign
             value.type_value binding.name.as_str self.scope.set_type drop
             binding.name.as_str self.ownership.mark_owner_available
             false function_opt value.type_value binding.name.as_str op self.record_owner_assignment
@@ -6491,7 +6511,7 @@ impl TypeChecker {
                 for origin in items.iter do
                     if origin function self.is_return_origin_valid ! then
                         self.current_location
-                        f"Stored borrow escapes local owner `{origin.place.format}` through capture `{destination}`"
+                        f"Stored borrow escapes {self.scope origin.place.format_local_owner} through capture `{destination}`"
                         common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
                     fi
                     if
@@ -8446,29 +8466,13 @@ impl TypeChecker {
         std::Option[common::Type]::None
     }
 
-    pub fn is_global_assignment
+    fn record_implicit_binding
         self:mut$TypeChecker
-        var_name:$str
-        function_opt:mut$std::Option[common::Function]
-    -> bool {
-        if
-            var_name self
-                .store
-                .variables
-                .has_str !
-        then
-            false return
-        fi
-        if function_opt std::Option::Some(function) is then
-            var_name.as_str function.variables common::variable_list_contains ! return
-        fi
-        # Root bindings obey the same block lifetime as function locals.
-        false
-    }
-
-    pub fn record_implicit_binding self:mut$TypeChecker var_name:$str op:mut$common::Op {
-        if var_name self.scope.bind ! then
-            f"Binding `{var_name}` shadows an existing variable; choose a different name" = message
+        binding:$common::PatternBinding
+        op:mut$common::Op
+    {
+        if binding.origin binding.name.as_str self.scope.bind ! then
+            f"Binding `{binding.name}` shadows an existing variable; choose a different name" = message
             op.location message common::ErrorKind::DuplicateName self.diagnostics.record_error_string
         fi
     }
@@ -8564,8 +8568,8 @@ impl TypeChecker {
                 .length name Place::new self.find_conflicting_loan
             std::Option::Some(conflict) is
         then
-            conflict f"Cannot replace owner `{name}` while it is borrowed"
-            self.current_location self.diagnostics self.ownership.report_loan_conflict
+            conflict f"Cannot replace {name.as_str self.format_owner} while it is borrowed"
+            self.report_loan_conflict
         fi
     }
 
@@ -8715,7 +8719,30 @@ impl TypeChecker {
                     .place self.ownership.canonical_storage = assigned_storage
             fi
 
-            function_opt var_name.as_str self.is_global_assignment = is_global
+            std::Option[u64]::None = local_index
+            common::StorageOrigin::Source = origin
+            if function_opt std::Option::Some(function) is then
+                var_name.as_str function.variables common::variable_list_index = local_index
+                if local_index std::Option::Some(index) is then
+                    index function
+                        .variables
+                        .get
+                        .unwrap
+                        .origin = origin
+                fi
+            elif
+                var_name self
+                    .store
+                    .variables
+                    .get std::Option::Some(variable) is
+            then
+                variable.origin = origin
+            fi
+            # Root bindings obey the same block lifetime as function locals.
+            function_opt.is_some local_index.is_none && var_name self
+                .store
+                .variables
+                .has && = is_global
             var_name.as_str self
                 .scope
                 .lookup
@@ -8732,7 +8759,9 @@ impl TypeChecker {
                     function_opt previous_type var_name.as_str op self.validate_owner_replacement
                 fi
             fi
-            is_global var_name.as_str self.scope.assign
+            if is_global ! then
+                origin var_name.as_str self.scope.assign
+            fi
 
             if var_name.as_str self.scope.is_block_binding then
                 var_name.as_str self
@@ -8763,10 +8792,6 @@ impl TypeChecker {
             fi
 
             # Try local variables first
-            std::Option[u64]::None = local_index
-            if function_opt std::Option::Some(function) is then
-                var_name.as_str function.variables common::variable_list_index = local_index
-            fi
             if local_index std::Option::Some(found_local_index) is then
                 common::Type::Placeholder = current_local_type
                 if function_opt std::Option::Some(function) is then
@@ -8835,7 +8860,7 @@ impl TypeChecker {
                 self.collect_assignment_origins = origins
                 effective_type self.expect_type
                 assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
-                if is_global ! var_name.as_str common::is_internal_variable_name || then
+                if is_global ! global_var.origin common::StorageOrigin::Temporary is || then
                     var_name.as_str self.ownership.mark_owner_available
                 fi
                 global_var.typ.clone = global_type
@@ -8909,7 +8934,7 @@ impl TypeChecker {
                         .get
                         .unwrap = receiver_value
                     if receiver_value.place std::Option::Some(place) is then
-                        f"`{place.format}`" = receiver_label
+                        f"`{self.scope place.format}`" = receiver_label
                     fi
                 fi
                 if expected_receiver.is_exclusive_borrow then
@@ -10203,7 +10228,7 @@ pub fn ensure_function_clone_method
     effect location.clone function_name.clone common::Function::with_stack_effect = function
     function_name.clone common::FunctionOrigin::DerivedMethod = function.origin
     std::List[common::Variable]::new = variables
-    typ.clone "self".to_str common::Variable variables.push
+    typ.clone "self".to_str common::StorageOrigin::Temporary common::Variable variables.push
     variables function common::Function::set_variables
     ops source_body::consume_source_body FunctionWork::Pending function_name.clone checks.functions.set
     function store.set_generated_recipe
@@ -10768,14 +10793,8 @@ impl TypeChecker {
                 capture.typ.is_borrow return
             fi
         done
-        if
-            root self
-                .store
-                .variables
-                .has
-        then
-            true return
-        fi
+        # Root state reaches closures only through captures. A same-named root
+        # binding cannot extend a local owner's lifetime (ADR-0165).
         for
             parameter in function
                 .stack_effect
@@ -10811,8 +10830,8 @@ impl TypeChecker {
                 if second_origins second_origin has_origin_descendant then
                     continue
                 fi
-                first_origin.place.format = first_place
-                second_origin.place.format = second_place
+                self.scope first_origin.place.format = first_place
+                self.scope second_origin.place.format = second_place
                 if first_origin.place second_origin.place.overlaps ! then
                     continue
                 fi
@@ -11050,7 +11069,7 @@ impl TypeChecker {
                     identity copy std::Option::Some = source_identity
                 fi
             fi
-            source_identity capture.name.clone capture.typ.clone block_scope::ScopedBinding capture.name.clone self
+            source_identity capture.name.clone capture.typ.clone capture.origin block_scope::ScopedBinding capture.name.clone self
                 .scope
                 .function_bindings
                 .set
@@ -11155,8 +11174,8 @@ impl TypeChecker {
                     .values
                     .length capture_name.as_str Place::new self.find_conflicting_loan std::Option::Some(conflict) is
             then
-                conflict f"Cannot capture owner `{capture_name}` while it is borrowed"
-                self.current_location self.diagnostics self.ownership.report_loan_conflict
+                conflict f"Cannot capture {capture_name.as_str self.format_owner} while it is borrowed"
+                self.report_loan_conflict
             fi
             captured_value self.release_value
             capture_exclusive capture_name.as_str Place::new closure_origins add_origin = closure_origins
@@ -11190,7 +11209,7 @@ impl TypeChecker {
                     return
                 fi
                 if hidden_name.as_str function.variables common::variable_list_contains ! then
-                    hidden_name.as_str common::Variable::new function.variables.push
+                    common::Type::Unknown hidden_name.clone common::StorageOrigin::Temporary common::Variable function.variables.push
                 fi
             else
                 op.location "`?` is only allowed in a function with one declared return value"
@@ -11218,7 +11237,7 @@ impl TypeChecker {
                 std::Option::Some(conflict) is
             then
                 conflict "Question-mark payload cannot borrow from its consumed source".to_str
-                checker.current_location checker.diagnostics checker.ownership.report_loan_conflict
+                checker.report_loan_conflict
                 return
             fi
             hidden_name.as_str checker.current_location checker.ownership.record_owner_move
@@ -12347,8 +12366,8 @@ impl TypeChecker {
 
             # Record pattern bindings in the arm scope; implicit bindings cannot
             # shadow an accessible outer variable (same rule as is-bindings).
-            for binding_var in op pattern::pattern_bindings.iter do
-                op binding_var.as_str self.record_implicit_binding
+            for binding in op common::pattern_value_of pattern::collect_bindings.iter do
+                op binding self.record_implicit_binding
             done
 
             match_subject_type op function_opt self.register_pattern_bindings
@@ -12437,14 +12456,15 @@ impl TypeChecker {
                 fi
             fi
             variant.clone common::PatternValue::EnumVariant = pattern_value
-            pattern_value pattern::binding_names = binding_names
-            if binding_names.is_empty ! self.in_branch_condition ! && then
+            pattern_value pattern::collect_bindings = bindings
+            if bindings.is_empty ! self.in_branch_condition ! && then
                 op.location "`is` with bindings is only allowed in if/elif conditions" common::ErrorKind::InvalidScope self.diagnostics.record_error
                 common::make_bool_type self.stack_push_type
                 return
             fi
-            for name in binding_names.iter do
-                op name.as_str self.record_implicit_binding
+            for binding in bindings.iter do
+                op binding self.record_implicit_binding
+                binding.name.clone binding_names.push
             done
             subject.capability typ.access_type = pattern_subject_type
             std::Map[std::String common::Type]::new = binding_types
@@ -12475,8 +12495,8 @@ impl TypeChecker {
                             .length subject_name.as_str Place::new self.find_conflicting_loan
                         std::Option::Some(conflict) is
                     then
-                        conflict f"Cannot move owner `{subject_name}` while it is borrowed"
-                        self.current_location self.diagnostics self.ownership.report_loan_conflict
+                        conflict f"Cannot move {subject_name.as_str self.format_owner} while it is borrowed"
+                        self.report_loan_conflict
                     elif subject_name.as_str self.ownership.owner_is_moved ! then
                         subject_name.as_str op self.record_conditional_move
                     fi
@@ -12541,7 +12561,7 @@ pub fn set_binding_type
     if function_opt std::Option::Some(function) is then
         for variable in function.variables.iter do
             if var_name variable.name.as_str == then
-                false var_name.as_str self.scope.assign
+                variable.origin var_name.as_str self.scope.assign
                 field_type var_name.as_str self.scope.set_type drop
                 return
             fi
@@ -15534,13 +15554,14 @@ fn analyze_ops
     if function_opt std::Option::Some(function) is then
         function checker.prepare_function_body
     else
-        checker
-            .store
-            .variables
-            .keys = global_names
-        for global_name in global_names.iter do
-            if global_name.as_str common::is_internal_variable_name then
-                global_name.as_str checker.ownership.mark_owner_moved
+        for
+            variable in checker
+                .store
+                .variables
+                .iter
+        do
+            if variable.second.origin common::StorageOrigin::Temporary is then
+                variable.first.as_str checker.ownership.mark_owner_moved
             fi
         done
     fi
@@ -16013,11 +16034,8 @@ impl TypeChecker {
         typ:$common::Type
         function:$std::Option[common::Function]
     {
-        if name common::is_internal_variable_name then
-            return
-        fi
         if name self.scope.find_scope_binding std::Option::Some(binding) is then
-            if binding.source_identity.is_some then
+            if binding.origin common::StorageOrigin::Temporary is binding.source_identity.is_some || then
                 return
             fi
         else
@@ -16752,8 +16770,8 @@ impl TypeChecker {
                 self.find_conflicting_loan std::Option::Some(conflict) is
             then
                 if parameter_type.is_exclusive_borrow then " exclusively" else "" fi = qualifier
-                conflict f"Cannot borrow `{place.format}`{qualifier} while it is borrowed"
-                self.current_location self.diagnostics self.ownership.report_loan_conflict
+                conflict f"Cannot borrow `{self.scope place.format}`{qualifier} while it is borrowed"
+                self.report_loan_conflict
             fi
         fi
     }
@@ -16773,7 +16791,7 @@ impl TypeChecker {
         for origin in items.iter do
             if origin function self.is_return_origin_valid ! then
                 self.current_location
-                f"Stored borrow escapes local owner `{origin.place.format}` through `{name}`"
+                f"Stored borrow escapes {self.scope origin.place.format_local_owner} through `{name}`"
                 common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
             fi
         done
@@ -16826,8 +16844,7 @@ impl TypeChecker {
                     f"Repeatable closure cannot return a borrow through exclusive capture `{origin.place.binding}`"
                     common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
                 elif checked_origin function self.is_return_origin_valid ! then
-                    origin.place.format = place
-                    self.current_location f"Borrowed return escapes local owner `{place}`"
+                    self.current_location f"Borrowed return escapes {self.scope origin.place.format_local_owner}"
                     common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
                 fi
             done
