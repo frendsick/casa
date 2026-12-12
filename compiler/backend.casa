@@ -112,7 +112,7 @@ struct FunctionPlanner {
     recursive_destruction: std::Option[RecursiveDestruction]
 }
 
-struct ResolvedStructField {
+struct ResolvedField {
     storage: common::FieldStoragePlan
     typ:     common::Type
 }
@@ -123,7 +123,7 @@ fn resolve_struct_field
     typ:$common::Type
     owner:$common::Type
     layouts:mut$common::LayoutPlanner
--> std::Option[ResolvedStructField] {
+-> std::Option[ResolvedField] {
     if member.struct_name store.structs.get std::Option::Some(declaration) is then
         if store owner.has_copy_layout then
             declaration owner common::copy_storage_struct
@@ -135,11 +135,11 @@ fn resolve_struct_field
                 member.member_index casa_struct layouts.plan_struct_member
                 std::Option::Some(storage) is
             then
-                typ.clone storage.clone ResolvedStructField std::Option::Some return
+                typ.clone storage.clone ResolvedField std::Option::Some return
             fi
         fi
     fi
-    std::Option[ResolvedStructField]::None
+    std::Option[ResolvedField]::None
 }
 
 impl BackendPlanner {
@@ -294,16 +294,34 @@ impl FunctionPlanner {
         fi
     }
 
-    # Consume a field address above its owner. Inline bodies belong to the
-    # containing allocation, so they are destroyed in place. C-compatible
-    # bodies have no resources.
+    # A Copy field only releases its backing allocation. Inline C-compatible
+    # bodies have no resources. Neither case calls a child destructor.
+    fn resolve_field_child_storage
+        self:$FunctionPlanner
+        typ:$common::Type
+        plan:$common::FieldStoragePlan
+    -> std::Option[StorageKind] {
+        if typ self.is_copy_aggregate then
+            std::Option[StorageKind]::None return
+        fi
+        if plan.stores_inline then
+            if self.state.store typ.has_trivial_c_field_layout then
+                std::Option[StorageKind]::None return
+            fi
+            StorageKind::Local std::Option::Some
+        else
+            StorageKind::Heap std::Option::Some
+        fi
+    }
+
+    # Consume a field address above its owner.
     fn compile_field_destruction
-        compiler:mut$FunctionPlanner
+        self:mut$FunctionPlanner
         typ:$common::Type
         plan:$common::FieldStoragePlan
         bytecode:mut$std::List[InstValue]
     {
-        if typ compiler.is_copy_aggregate then
+        if plan typ self.resolve_field_child_storage std::Option::Some(storage) is else
             if plan.stores_inline then
                 InstValue::Drop bytecode.push
             else
@@ -312,18 +330,9 @@ impl FunctionPlanner {
             fi
             return
         fi
-        if plan.stores_inline compiler.state.store typ.has_trivial_c_field_layout && then
-            InstValue::Drop bytecode.push
-            return
-        fi
-        bytecode plan typ compiler.emit_field_projection
-        if plan.stores_inline then
-            StorageKind::Local
-        else
-            StorageKind::Heap
-        fi = storage
+        bytecode plan typ self.emit_field_projection
         std::List[u64]::new = no_locals
-        bytecode no_locals true storage typ compiler.compile_child_destruction
+        bytecode no_locals true storage typ self.compile_child_destruction
     }
 
     fn get_struct_field_plan
@@ -770,44 +779,32 @@ impl FunctionPlanner {
         bytecode storage_kind compiler.finish_destruction
     }
 
-    fn compile_enum_variant_fields
-        compiler:mut$FunctionPlanner
-        typ:$common::Type
+    # Plan a complete variant in cleanup order for both cycle analysis and
+    # code generation. Partial moves are handled by compile_pattern_destruction.
+    fn plan_enum_destruction_fields
+        self:mut$FunctionPlanner
         casa_enum:$common::CasaEnum
+        substitutions:$std::Map[std::String common::Type]
         variant_name:$str
-        skipped_count:u64
-        bytecode:mut$std::List[InstValue]
-        storage_kind:StorageKind
-    {
-        casa_enum.type_vars typ common::aggregate_type_bindings = substitutions
-        if variant_name casa_enum.variant_types.get_str std::Option::Some(payload_types) is then
-            payload_types.length = payload_index
-            while 0 payload_index != do
-                1 -= payload_index
-                substitutions payload_index payload_types
-                    .get
-                    .unwrap
-                    .substitute = payload_type
-                if skipped_count payload_index > payload_type compiler.is_copy_aggregate ! && then
-                    continue
-                fi
-                if
-                    payload_type compiler
-                        .state
-                        .checked
-                        .needs_destruction !
-                then
-                    continue
-                fi
-                InstValue::Dup bytecode.push
-                payload_index variant_name casa_enum compiler.get_enum_field_plan = plan
-                plan.offset i64::try_from.unwrap
-                InstValue::Push bytecode.push
-                InstValue::Add bytecode.push
-                bytecode plan payload_type compiler.compile_field_destruction
-            done
+    -> std::List[ResolvedField] {
+        std::List[ResolvedField]::new = fields
+        if variant_name casa_enum.variant_types.get_str std::Option::Some(payload_types) is else
+            fields return
         fi
-        bytecode storage_kind compiler.finish_destruction
+        payload_types.length = payload_index
+        while 0 payload_index != do
+            1 -= payload_index
+            substitutions payload_index payload_types
+                .get
+                .unwrap
+                .substitute = payload_type
+            if payload_type self.destruction_needs_function ! then
+                continue
+            fi
+            payload_index variant_name casa_enum self.get_enum_field_plan = plan
+            payload_type plan ResolvedField fields.push
+        done
+        fields
     }
 
     fn compile_enum_fields
@@ -827,11 +824,19 @@ impl FunctionPlanner {
         enum_local InstValue::LocalGet bytecode.push
         InstValue::Load64 bytecode.push
         end_label labels.clone InstValue::JumpTable bytecode.push
+        casa_enum.type_vars typ common::aggregate_type_bindings = substitutions
         0 = variant_index: u64
         for variant_name in casa_enum.variants.iter do
             variant_index labels.get.unwrap copy InstValue::Label bytecode.push
             enum_local InstValue::LocalGet bytecode.push
-            storage_kind bytecode 0 variant_name.as_str casa_enum typ compiler.compile_enum_variant_fields
+            variant_name.as_str substitutions casa_enum compiler.plan_enum_destruction_fields = fields
+            for field in fields.iter do
+                InstValue::Dup bytecode.push
+                field.storage.offset i64::try_from.unwrap InstValue::Push bytecode.push
+                InstValue::Add bytecode.push
+                bytecode field.storage field.typ compiler.compile_field_destruction
+            done
+            bytecode storage_kind compiler.finish_destruction
             end_label InstValue::Jump bytecode.push
             1 += variant_index
         done
@@ -997,18 +1002,9 @@ impl FunctionPlanner {
         plan:$common::FieldStoragePlan
         children:mut$std::List[DestructionNode]
     {
-        if typ compiler.is_copy_aggregate then
-            return
+        if plan typ compiler.resolve_field_child_storage std::Option::Some(storage) is then
+            children storage typ compiler.push_destruction_child
         fi
-        if plan.stores_inline compiler.state.store typ.has_trivial_c_field_layout && then
-            return
-        fi
-        if plan.stores_inline then
-            StorageKind::Local
-        else
-            StorageKind::Heap
-        fi = storage
-        children storage typ compiler.push_destruction_child
     }
 
     # List the destruction functions that `compile_destruction_body` calls for
@@ -3237,7 +3233,7 @@ impl FunctionPlanner {
         member:$common::StructMemberAccess
         typ:$common::Type
         bytecode:mut$std::List[InstValue]
-    -> std::Option[ResolvedStructField] {
+    -> std::Option[ResolvedField] {
         member.struct_name.clone common::GenericType::new common::Type::Generic = owner
         if self.function std::Option::Some(function) is then
             if
@@ -3266,7 +3262,7 @@ impl FunctionPlanner {
         owner:$common::Type
         typ:$common::Type
         bytecode:mut$std::List[InstValue]
-    -> std::Option[ResolvedStructField] {
+    -> std::Option[ResolvedField] {
         self.state = state
         if state.layouts owner typ state.store member resolve_struct_field std::Option::Some(field) is then
             if 0 field.storage.offset != then
@@ -3276,7 +3272,7 @@ impl FunctionPlanner {
             field std::Option::Some
         else
             f"Cannot determine member {member.member_index} storage of struct `{member.struct_name}`" self.record_failure_string
-            std::Option[ResolvedStructField]::None
+            std::Option[ResolvedField]::None
         fi
     }
 
@@ -7627,16 +7623,10 @@ impl FunctionPlanner {
             .unwrap = casa_enum
         casa_enum.type_vars typ common::aggregate_type_bindings = substitutions
         for variant_name in casa_enum.variants.iter do
-            if variant_name.as_str casa_enum.variant_types.get_str std::Option::Some(payload_types) is then
-                for payload_index in payload_types.length 0 std::Range::new do
-                    substitutions payload_index payload_types
-                        .get
-                        .unwrap
-                        .substitute = payload_type
-                    payload_index variant_name.as_str casa_enum self.get_enum_field_plan = plan
-                    children plan payload_type self.push_field_destruction_child
-                done
-            fi
+            variant_name.as_str substitutions casa_enum self.plan_enum_destruction_fields = fields
+            for field in fields.iter do
+                children field.storage field.typ self.push_field_destruction_child
+            done
         done
         children
     }
