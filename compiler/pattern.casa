@@ -2,12 +2,7 @@
 import "std" as std
 import "common" as common
 
-pub fn is_wildcard value:$common::PatternValue -> bool {
-    if value common::PatternValue::EnumVariant(variant) is then
-        common::MATCH_WILDCARD variant.variant_name.as_str == return
-    fi
-    false
-}
+pub fn is_wildcard value:$common::PatternValue -> bool { value common::PatternValue::Wildcard is }
 
 pub fn pattern_is_wildcard op:$common::Op -> bool { op common::pattern_value_of is_wildcard }
 
@@ -41,7 +36,7 @@ pub fn collect_bindings value:$common::PatternValue -> std::List[common::Pattern
                 0 alternatives.get.unwrap collect_bindings bindings.append
             fi
         }
-        common::PatternValue::Literal(_) => {}
+        common::PatternValue::Literal(_) | common::PatternValue::Wildcard => {}
     end
     bindings
 }
@@ -91,18 +86,34 @@ pub fn enum_payload_types
     types
 }
 
-# Constructor matrices keep payload correlations. A zero constructor count is
-# an open literal domain, which requires a default row for exhaustiveness.
-pub struct CoveragePattern derives std::Clone {
-    pub constructor: std::String
-    pub domain_size: u64
-    pub children:    std::List[CoveragePattern]
+# Constructor identity uses the decoded literal value, independent of source spelling.
+enum Constructor derives std::Eq std::Hashable std::Clone {
+    False
+    True
+    Char(i64)
+    Int(i64)
+    Str(std::String)
+    Struct(std::String)
+    Variant(std::String std::String)
 }
 
-impl CoveragePattern {
-    pub fn any -> CoveragePattern { std::List[CoveragePattern]::new 0 "".to_str CoveragePattern }
+enum Domain derives std::Copy {
+    Open
+    Finite(u64)
+}
 
-    pub fn is_any self:$CoveragePattern -> bool { self.constructor.is_empty }
+impl Domain {
+    fn is_complete self:Domain count:u64 -> bool {
+        if self Domain::Finite(size) is then
+            count size == return
+        fi
+        false
+    }
+}
+
+pub enum CoveragePattern derives std::Clone {
+    Any
+    Apply(Constructor Domain std::List[CoveragePattern])
 }
 
 pub fn coverage_pattern
@@ -116,7 +127,7 @@ pub fn coverage_pattern
             store subject pattern cover_struct_pattern
         }
         common::PatternValue::Literal(literal) => literal cover_literal_pattern
-        _ => CoveragePattern::any
+        _ => CoveragePattern::Any
     end
 }
 
@@ -131,21 +142,25 @@ impl CoverageRow {
         columns CoverageRow
     }
 
-    fn specialize self:$CoverageRow constructor:$CoveragePattern -> std::Option[CoverageRow] {
+    fn specialize self:$CoverageRow constructor:$Constructor arity:u64 -> std::Option[CoverageRow] {
         0 self
             .columns
             .get
             .unwrap = head
         std::List[CoveragePattern]::new = columns
-        if head.is_any then
-            for child in constructor.children.iter do
-                CoveragePattern::any columns.push
-            done
-        elif head.constructor constructor.constructor == then
-            head.children.clone columns.append
-        else
-            std::Option[CoverageRow]::None return
-        fi
+        head match
+            CoveragePattern::Any => {
+                for index in arity 0 std::Range::new do
+                    CoveragePattern::Any columns.push
+                done
+            }
+            CoveragePattern::Apply(key _ children) => {
+                if key constructor != then
+                    std::Option[CoverageRow]::None return
+                fi
+                children.clone columns.append
+            }
+        end
         for index in self.columns.length 1 std::Range::new do
             index self
                 .columns
@@ -169,17 +184,20 @@ impl CoverageRow {
     }
 }
 
-fn specialize_rows
+# Specialize the whole row so coverage keeps correlations between payload positions.
+fn is_useful_for_constructor
+    candidate:$CoverageRow
     rows:$std::List[CoverageRow]
-    constructor:$CoveragePattern
--> std::List[CoverageRow] {
+    constructor:$Constructor
+    arity:u64
+-> bool {
     std::List[CoverageRow]::new = specialized
     for row in rows.iter do
-        if constructor row.specialize std::Option::Some(value) is then
+        if arity constructor row.specialize std::Option::Some(value) is then
             value specialized.push
         fi
     done
-    specialized
+    specialized arity constructor candidate.specialize.unwrap is_useful
 }
 
 pub fn is_useful candidate:$CoverageRow rows:$std::List[CoverageRow] -> bool {
@@ -193,36 +211,29 @@ pub fn is_useful candidate:$CoverageRow rows:$std::List[CoverageRow] -> bool {
         .columns
         .get
         .unwrap = head
-    if head.is_any ! then
-        head rows specialize_rows = specialized
-        specialized head candidate.specialize.unwrap is_useful return
+    if head CoveragePattern::Apply(key _ children) is then
+        children.length key rows candidate is_useful_for_constructor return
     fi
-    std::Map[std::String CoveragePattern]::new = constructors
+    # In a typed column each constructor has the same domain and a fixed arity.
+    std::Map[Constructor u64]::new = arities
+    Domain::Open = domain
     for row in rows.iter do
         0 row
             .columns
             .get
             .unwrap = first
-        if first.is_any ! then
-            first.clone first.constructor.clone constructors.set
+        if first CoveragePattern::Apply(key current_domain children) is then
+            current_domain copy = domain
+            children.length key.clone arities.set
         fi
     done
-    for entry in constructors.iter do
-        entry.second = constructor
-        if 0 constructor.domain_size == constructors.length constructor.domain_size != || then
-            break
-        fi
-        constructor rows specialize_rows = specialized
-        if specialized constructor candidate.specialize.unwrap is_useful then
-            true return
-        fi
-    done
-    if constructors.is_empty ! then
-        constructors.values = values
-        0 values.get.unwrap = first
-        if 0 first.domain_size != constructors.length first.domain_size == && then
-            false return
-        fi
+    if arities.length domain.is_complete then
+        for entry in arities.iter do
+            if entry.second copy entry.first rows candidate is_useful_for_constructor then
+                true return
+            fi
+        done
+        false return
     fi
     std::List[CoverageRow]::new = defaults
     for row in rows.iter do
@@ -230,18 +241,12 @@ pub fn is_useful candidate:$CoverageRow rows:$std::List[CoverageRow] -> bool {
             0 row
                 .columns
                 .get
-                .unwrap
-                .is_any
+                .unwrap CoveragePattern::Any is
         then
             row.tail defaults.push
         fi
     done
     defaults candidate.tail is_useful
-}
-
-pub fn wildcard -> common::PatternValue {
-    std::Option[i64]::None common::MATCH_WILDCARD.to_str "".to_str common::EnumVariant::new
-    common::PatternValue::EnumVariant
 }
 
 pub fn binding_locations value:$common::PatternValue name:$str -> std::List[common::Location] {
@@ -272,25 +277,22 @@ fn cover_struct_pattern
             if member.name pattern.bindings.get std::Option::Some(child) is then
                 store substitutions member.typ.substitute child coverage_pattern
             else
-                CoveragePattern::any
+                CoveragePattern::Any
             fi children.push
         done
     fi
-    children 1 f"struct:{pattern.struct_name}" CoveragePattern
+    children 1 Domain::Finite pattern.struct_name.clone Constructor::Struct CoveragePattern::Apply
 }
 
 fn cover_literal_pattern literal:$common::LiteralPattern -> CoveragePattern {
-    std::List[CoveragePattern]::new = children
-    0 = count: u64
+    std::List[CoveragePattern]::new
     literal.value match
-        common::LiteralValue::Bool(boolean) => {
-            2 = count: u64 f"bool:{boolean}"
-        }
-        common::LiteralValue::Char(character) => f"char:{character}"
-        common::LiteralValue::Int(number) => f"int:{number.value}"
-        common::LiteralValue::Str(text) => f"str:{text}"
-    end = constructor
-    children count constructor CoveragePattern
+        common::LiteralValue::Bool(true) => 2 Domain::Finite Constructor::True
+        common::LiteralValue::Bool(false) => 2 Domain::Finite Constructor::False
+        common::LiteralValue::Char(character) => Domain::Open character copy Constructor::Char
+        common::LiteralValue::Int(number) => Domain::Open number.value Constructor::Int
+        common::LiteralValue::Str(text) => Domain::Open text.clone Constructor::Str
+    end CoveragePattern::Apply
 }
 
 fn cover_enum_pattern
@@ -299,9 +301,6 @@ fn cover_enum_pattern
     store:$common::SymbolStore
 -> CoveragePattern {
     std::List[CoveragePattern]::new = children
-    if common::MATCH_WILDCARD variant.variant_name.as_str == then
-        CoveragePattern::any return
-    fi
     store variant subject enum_payload_types = types
     0 = index: u64
     for typ in types.iter do
@@ -311,13 +310,16 @@ fn cover_enum_pattern
                 .get
                 .unwrap coverage_pattern
         else
-            CoveragePattern::any
+            CoveragePattern::Any
         fi children.push
         1 += index
     done
-    0 = count: u64
     if variant.enum_name store.enums.get std::Option::Some(declaration) is then
-        declaration.variants.length = count
-    fi
-    children count f"enum:{variant.enum_name}::{variant.variant_name}" CoveragePattern
+        declaration.variants.length Domain::Finite
+    else
+        # An unresolved variant cannot establish exhaustiveness.
+        Domain::Open
+    fi = domain
+    variant.variant_name.clone variant.enum_name.clone Constructor::Variant = key
+    children domain key CoveragePattern::Apply
 }
