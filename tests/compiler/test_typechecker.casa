@@ -370,6 +370,83 @@ pub fn test_finite_aggregate_specializations {
     done
 }
 
+pub fn test_recipe_cycle_through_cleanup {
+    "recipe_cycle_through_cleanup" test::test_start
+    "struct Box[T] { v:T } enum Tree[T] { End } impl Tree { fn drop[T] self:mut$Tree[T] { Tree[Box[T]]::End drop } }" = declaration
+    declaration "drop }" str::find.unwrap = drop_offset
+    for use in ["", "Tree[i64]::End drop"].iter do
+        error::Diagnostics::new = diagnostics
+        f"{declaration} {use}" = source
+        diagnostics source.as_str typecheck_source = result
+        diagnostics "cleanup declaration resolves" helpers::assert_no_errors
+        result.get_diagnostics "one cleanup cycle" 1 helpers::assert_error_count
+        result.get_diagnostics "changed receiver binding" "`T` becomes `Box[T]`" helpers::assert_error_contains
+        result.get_diagnostics "source cycle" "cycle: Tree::drop -> Tree::drop" helpers::assert_error_contains
+        for
+            entry in result
+                .get_diagnostics
+                .entries
+                .iter
+        do
+            if entry error::Diagnostic::Error(failure) is then
+                "cleanup cycle kind" common::ErrorKind::TypeMismatch failure.kind test::assert_eq
+                "cycle points at the recursive drop" drop_offset failure
+                    .location
+                    .span
+                    .offset test::assert_eq
+            fi
+        done
+        "failed specialization cannot reach the backend" result.into_checked_program.is_error test::assert_true
+    done
+}
+
+pub fn test_recipe_cycle_through_implicit_cleanup {
+    "recipe_cycle_through_implicit_cleanup" test::test_start
+    error::Diagnostics::new = diagnostics
+    diagnostics
+    "struct Box[T] { v:T } enum Tree[T] { End } impl Tree { fn drop[T] self:mut$Tree[T] { self visit } } fn visit[U] input:$Tree[U] { Tree[Box[U]]::End Box = local } Tree[i64]::End drop"
+    typecheck_source = result
+    diagnostics "cleanup through a helper resolves" helpers::assert_no_errors
+    result.get_diagnostics "the field cleanup closes the cycle"
+    "cycle: Tree::drop -> visit -> Tree::drop" helpers::assert_error_contains
+
+    diagnostics
+    "struct Box[T] { v:T } enum Tree[T] { End } fn dispose[U] value:U { value drop } impl Tree { fn drop[T] self:mut$Tree[T] { Tree[Box[T]]::End dispose } } Tree[i64]::End drop"
+    typecheck_source = indirect
+    diagnostics "generic cleanup helper resolves" helpers::assert_no_errors
+    indirect.get_diagnostics "a dropped type parameter also calls cleanup"
+    "`T` becomes `Box[T]`" helpers::assert_error_contains
+}
+
+pub fn test_deferred_cleanup_cycle {
+    "deferred_cleanup_cycle" test::test_start
+    "struct Box[T] { v:T } enum Tree[T] { End } trait View { fn observe self:$self } fn dispatch[X:View] item:$X { item.observe } impl Tree { fn drop[T] self:mut$Tree[T] { self dispatch } }" = declarations
+    for
+        use in [
+            "impl[T] Tree[T]:View { fn observe self:$Tree[T] { Tree[Box[T]]::End drop } } Tree[i64]::End drop",
+            "impl[T] Tree[T]:View { fn observe self:$Tree[T] { if false then Tree[str]::End drop fi } } Tree[str]::End drop Tree[i64]::End drop",
+        ].iter
+    do
+        error::Diagnostics::new = diagnostics
+        f"{declarations} {use}" = source
+        diagnostics source.as_str typecheck_source = result
+        diagnostics "trait call in a cleanup method resolves" helpers::assert_no_errors
+        result.get_diagnostics "a concrete trait target closes the cycle"
+        "`Tree[i64]` becomes `Tree[" helpers::assert_error_contains
+    done
+}
+
+pub fn test_recipe_cycle_preserves_cleanup_bindings {
+    "recipe_cycle_preserves_cleanup_bindings" test::test_start
+    error::Diagnostics::new = diagnostics
+    diagnostics
+    "enum Tree[T] { End } impl Tree { fn drop[T] self:mut$Tree[T] { if false then Tree[T]::End drop fi } } Tree[i64]::End drop Tree[str]::End drop"
+    typecheck_source = result
+    diagnostics "recursive cleanup resolves" helpers::assert_no_errors
+    result.get_diagnostics "independent cleanup specializations can recurse" helpers::assert_no_errors
+    "recursive cleanup reaches the backend" result.into_checked_program.is_ok test::assert_true
+}
+
 pub fn test_recipe_cycle_shared_subgraphs {
     "recipe_cycle_shared_subgraphs" test::test_start
     error::Diagnostics::new = diagnostics
@@ -728,6 +805,10 @@ pub fn run_tests {
     test_recursive_aggregate_expansion
     test_expanding_aggregate_cleanup_borrows
     test_finite_aggregate_specializations
+    test_recipe_cycle_through_cleanup
+    test_recipe_cycle_through_implicit_cleanup
+    test_deferred_cleanup_cycle
+    test_recipe_cycle_preserves_cleanup_bindings
     test_recipe_cycle_shared_subgraphs
     test_recipe_cycle_preserves_mutual_binding_changes
     test_recipe_cycle_components_preserve_independent_bindings
