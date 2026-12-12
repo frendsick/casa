@@ -202,9 +202,13 @@ struct TypedValue derives std::Clone {
     # A compiler binding path that addresses a view without a place, such as
     # a field of a call result. Ownership checking does not use it.
     address_place:       std::Option[Place]
-    # Field paths through exclusive aliases have no local storage. Keep
-    # these separate from loans carried in the projected value's payload.
-    projected_aliases:   std::List[Place]
+    # Exclusive bindings at a join and field paths through exclusive aliases
+    # can have no single storage place. Keep their direct accesses separate
+    # from loans carried in the value's payload.
+    borrow_aliases:      std::List[Place]
+    # Only direct reads on every path can lend the binding to a later call.
+    # A returned borrow may carry exactly the same origins.
+    direct_read:         bool
     capability:          ValueCapability
     binding:             std::Option[std::String]
     source:              std::Option[i64]
@@ -391,19 +395,20 @@ impl Origin {
 
     # Narrow only the receiver's own reborrow. The other origins describe
     # loans stored in the value and do not follow the getter's field path.
-    fn project_local_reborrow
+    fn project_receiver_borrow
         self:$Origin
         projected_place:$std::Option[Place]
         receiver_aliases:$std::List[Place]
         field:$str
     -> std::Option[Place] {
-        if self.kind OriginKind::LocalReborrow(_) is ! then
-            std::Option[Place]::None return
-        fi
-        if projected_place std::Option::Some(place) is then
-            if place self.place.contains then
-                place.clone std::Option::Some return
+        if self.kind OriginKind::LocalReborrow(_) is then
+            if projected_place std::Option::Some(place) is then
+                if place self.place.contains then
+                    place.clone std::Option::Some return
+                fi
             fi
+        elif self.kind OriginKind::Place is ! then
+            std::Option[Place]::None return
         fi
         if receiver_aliases self.place.is_in then
             field self.place.project std::Option::Some return
@@ -1267,12 +1272,17 @@ fn have_same_pattern_bindings
     true
 }
 
+struct ReceiverAliases {
+    places:      std::List[Place]
+    direct_read: bool
+}
+
 # A copied field keeps only its payload loans. A borrowed field also keeps
 # the precise path through a local exclusive borrow.
 fn project_getter_origins
     shared_origins:$std::Option[std::List[Origin]]
     projected_place:$std::Option[Place]
-    receiver_aliases:$std::List[Place]
+    receiver_aliases:$ReceiverAliases
     projected_aliases:mut$std::List[Place]
     field:$str
     duplicable:bool
@@ -1284,11 +1294,23 @@ fn project_getter_origins
     fi
     for origin in current_origins.iter do
         if
-            field receiver_aliases projected_place origin.project_local_reborrow
+            field receiver_aliases.places projected_place origin.project_receiver_borrow
             std::Option::Some(projected) is
         then
             if duplicable ! then
                 projected.clone projected_aliases.push
+                # A call result can share a source with a direct read on a
+                # different branch. Its storage remains opaque (ADR-0108).
+                # Mixed joins keep whole inputs even for distinct sources.
+                # Track opacity per source if disjoint writes need that precision.
+                if
+                    receiver_aliases.direct_read ! origin
+                        .place
+                        .fields
+                        .is_empty && receiver_aliases.places origin.place.is_in &&
+                then
+                    false origin.with_capability origins append_origin = origins
+                fi
                 false false origin.kind copy projected Origin origins append_origin = origins
             fi
             continue
@@ -1400,10 +1422,14 @@ impl TypedValue {
         other.binding.is_none
     }
 
-    # A projected alias has no local storage place. At a control-flow join
-    # every projected path can be the one used by the next borrow.
+    fn add_borrow_alias self:mut$TypedValue place:$Place {
+        if self.borrow_aliases place.is_in ! then
+            place.clone self.borrow_aliases.push
+        fi
+    }
+
     fn get_borrow_places self:$TypedValue -> std::List[Place] {
-        self.projected_aliases.clone = places
+        self.borrow_aliases.clone = places
         if self.place std::Option::Some(place) is then
             place.clone places.push
         fi
@@ -1425,12 +1451,26 @@ impl TypedValue {
                 if self.get_borrow_places source.place.is_in then
                     exclusive = source.exclusive
                 fi
+            elif source.kind OriginKind::Place is self.borrow_aliases source.place.is_in && then
+                exclusive = source.exclusive
             fi
         done
     }
 
-    pub fn same_place self:$TypedValue other:$TypedValue -> bool {
-        other.place self.place same_optional_place
+    fn same_borrow_storage self:$TypedValue other:$TypedValue -> bool {
+        if
+            other.place self.place same_optional_place !
+            self.direct_read other.direct_read != ||
+            self.borrow_aliases.length other.borrow_aliases.length != ||
+        then
+            false return
+        fi
+        for place in self.borrow_aliases.iter do
+            if other.borrow_aliases place.is_in ! then
+                false return
+            fi
+        done
+        true
     }
 
     pub fn clear_owner_source self:mut$TypedValue {
@@ -1591,6 +1631,42 @@ impl TypedStack {
         done
     }
 
+    # Pending reads still hold the old loan after a binding is reassigned.
+    # They no longer access or move the new binding.
+    fn detach_reassigned_borrow self:mut$TypedStack name:$str {
+        for value in self.values.iter_mut do
+            if value.capability ValueCapability::Exclusive is ! then
+                continue
+            fi
+            if value.place std::Option::Some(place) is then
+                if place.binding.as_str name == then
+                    if place.fields.is_empty ! then
+                        true place value
+                            .origins
+                            .live
+                            .clone add_origin = value.origins.live
+                    fi
+                    false = value.direct_read
+                    std::Option[Place]::None = value.place
+                fi
+            fi
+            value.borrow_aliases.length = index
+            while 0 index != do
+                1 -= index
+                if
+                    index value
+                        .borrow_aliases
+                        .get
+                        .unwrap
+                        .binding
+                        .as_str name ==
+                then
+                    index value.borrow_aliases.remove drop
+                fi
+            done
+        done
+    }
+
     # Pure stack comparison on the types slice (origins are not compared).
     pub fn equals self:$TypedStack other:$TypedStack -> bool {
         if self.values.length other.values.length != then
@@ -1625,26 +1701,41 @@ impl TypedStack {
                 .values
                 .get
                 .unwrap = candidate_value
-            if candidate_value value.same_owner_source ! then
-                value.clear_owner_source
-            elif candidate_value value.same_place ! then
-                std::Option[Place]::None = value.place
-            fi
-            for alias in candidate_value.projected_aliases.iter do
-                if value.projected_aliases alias.is_in ! then
-                    alias.clone value.projected_aliases.push
-                fi
-            done
-            # Branches bind receivers separately. A joined view keeps a shared path only.
-            if candidate_value.address_place value.address_place same_optional_place ! then
-                std::Option[Place]::None = value.address_place
-            fi
             value
                 .origins
                 .live
                 .clone = original_origins
             original_origins candidate_value value.merge_loan_spans
             candidate_value.origins.live original_origins merge_origins = merged_origins
+            value.direct_read candidate_value.direct_read && = value.direct_read
+            if candidate_value value.same_owner_source ! then
+                value.clear_owner_source
+            elif candidate_value.place value.place same_optional_place ! then
+                if value.capability ValueCapability::Exclusive is then
+                    # A direct field normally contributes its storage at the
+                    # destination. Keep it here before clearing the only place.
+                    if value.place std::Option::Some(place) is then
+                        if place.fields.is_empty ! then
+                            true place merged_origins add_origin = merged_origins
+                        fi
+                        place.clone value.borrow_aliases.push
+                    fi
+                    if candidate_value.place std::Option::Some(incoming) is then
+                        if incoming.fields.is_empty ! then
+                            true incoming merged_origins add_origin = merged_origins
+                        fi
+                        incoming value.add_borrow_alias
+                    fi
+                fi
+                std::Option[Place]::None = value.place
+            fi
+            for alias in candidate_value.borrow_aliases.iter do
+                alias value.add_borrow_alias
+            done
+            # Branches bind receivers separately. A joined view keeps a shared path only.
+            if candidate_value.address_place value.address_place same_optional_place ! then
+                std::Option[Place]::None = value.address_place
+            fi
             merged_origins = value.origins.live
             candidate_value.origins.cleanup value
                 .origins
@@ -2274,6 +2365,9 @@ impl OwnershipChecker {
                 std::Option[LoanConflict]::None return
             fi
         fi
+        if value.direct_read value.borrow_aliases place.is_in && then
+            std::Option[LoanConflict]::None return
+        fi
         if value.place std::Option::Some(value_place) is then
             # A pending exclusive receiver can lend a field for a write.
             # Replacing the borrowed field itself would invalidate the read.
@@ -2315,7 +2409,11 @@ impl OwnershipChecker {
                 continue
             fi
             if origin.kind OriginKind::Place is then
-                origin std::Option::Some return
+                # A reassigned parameter can now alias different storage.
+                # Its original input loan still belongs to the old value.
+                if place self.is_storage_alias ! then
+                    origin std::Option::Some return
+                fi
             fi
             if origin.kind OriginKind::LocalReborrow(_) is then
                 if self.binding_loans origin.is_current_reborrow then
@@ -2635,13 +2733,13 @@ impl OwnershipChecker {
         value:$TypedValue
         expected:$common::Type
     -> std::Option[std::List[Origin]] {
-        if expected.is_shared_borrow then
-            # Weaken only this input's reborrow, leaving earlier fields intact.
+        if expected.is_shared_borrow expected.is_exclusive_borrow value.borrow_aliases.is_empty ! && || then
+            # Adjust only this input's reborrow, leaving earlier fields intact.
             value
                 .origins
                 .live
                 .clone = sources
-            false sources value.set_reborrow_access
+            expected.is_exclusive_borrow sources value.set_reborrow_access
             sources target merge_origins = target
         else
             value.origins.live target merge_origins = target
@@ -3998,7 +4096,7 @@ impl TypeChecker {
         false std::Map[Origin std::Option[LoanSpan]]::new
         position self.unnamed_callable_origins
         std::Option[i64]::None std::Option[std::String]::None
-        typ.capability std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+        typ.capability false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
         std::List[LiteralRef]::new common::empty_location typ position std::Option::Some TypedValue
     }
 
@@ -4350,9 +4448,15 @@ impl TypeChecker {
         stack_depth:u64
         access:LoanAccess
         ignored_bindings:$std::List[std::String]
+        ignored_index:std::Option[u64]
     -> std::Option[LoanConflict] {
         access LoanAccess::Shared is ! = exclusive
         for index in stack_depth 0 std::Range::new do
+            if ignored_index std::Option::Some(skip) is then
+                if index skip == then
+                    continue
+                fi
+            fi
             index self
                 .stack
                 .values
@@ -4431,7 +4535,7 @@ impl TypeChecker {
         exclusive:bool
     -> std::Option[LoanConflict] {
         std::List[std::String]::new = ignored_bindings
-        ignored_bindings exclusive borrow_access stack_depth place self.find_conflicting_loan_except
+        std::Option[u64]::None ignored_bindings exclusive borrow_access stack_depth place self.find_conflicting_loan_except
     }
 
     pub fn type_is_duplicable
@@ -4616,7 +4720,7 @@ impl TypeChecker {
                 event.name.as_str self.ownership.has_reported_move_conflict ! &&
             then
                 if
-                    ending_names LoanAccess::Exclusive self
+                    std::Option[u64]::None ending_names LoanAccess::Exclusive self
                         .stack
                         .values
                         .length event.name.as_str Place::new
@@ -4674,7 +4778,7 @@ impl TypeChecker {
         false std::Map[Origin std::Option[LoanSpan]]::new
         ValueOrigins::new
         std::Option[i64]::None std::Option[std::String]::None
-        type_value.capability std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+        type_value.capability false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
         std::List[LiteralRef]::new self.current_location.clone type_value.clone std::Option[u64]::None TypedValue
         self
             .stack
@@ -4743,7 +4847,7 @@ impl TypeChecker {
         fi
         std::List[std::String]::new
         std::Set[CallableTarget]::new
-        false loan_spans origins source binding capability std::List[Place]::new std::Option[Place]::None place
+        false loan_spans origins source binding capability type_value.is_exclusive_borrow std::List[Place]::new std::Option[Place]::None place
         std::List[LiteralRef]::new self.current_location.clone stack_type
         std::Option[u64]::None TypedValue
         self
@@ -4766,7 +4870,7 @@ impl TypeChecker {
         true std::Map[Origin std::Option[LoanSpan]]::new
         ValueOrigins::new
         std::Option[i64]::None std::Option[std::String]::None
-        ValueCapability::Owned std::List[Place]::new
+        ValueCapability::Owned false std::List[Place]::new
         std::Option[Place]::None std::Option[Place]::None literals
         self.current_location.clone type_value.clone std::Option[u64]::None TypedValue
         self
@@ -5075,7 +5179,7 @@ impl TypeChecker {
             false std::Map[Origin std::Option[LoanSpan]]::new
             ValueOrigins::new
             std::Option[i64]::None std::Option[std::String]::None
-            ValueCapability::Owned std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+            ValueCapability::Owned false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
             std::List[LiteralRef]::new common::empty_location common::Type::Missing std::Option[u64]::None TypedValue return
         fi
         self
@@ -5133,7 +5237,7 @@ impl TypeChecker {
                 false std::Map[Origin std::Option[LoanSpan]]::new
                 ValueOrigins::new
                 std::Option[i64]::None std::Option[std::String]::None
-                ValueCapability::Owned std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+                ValueCapability::Owned false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
                 std::List[LiteralRef]::new common::empty_location inferred std::Option[u64]::None TypedValue return
             fi
         fi
@@ -5465,7 +5569,7 @@ impl TypeChecker {
                 false std::Map[Origin std::Option[LoanSpan]]::new
                 ValueOrigins::new
                 std::Option[i64]::None std::Option[std::String]::None
-                resolved.capability std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+                resolved.capability false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
                 literals.clone self.current_location.clone resolved std::Option[u64]::None TypedValue
                 self
                     .stack
@@ -6303,7 +6407,7 @@ impl TypeChecker {
         field:$std::Option[std::String]
         result_use:CallResultUse
         projected_place:$std::Option[Place]
-        receiver_aliases:$std::List[Place]
+        receiver_aliases:$ReceiverAliases
         receiver_capability:$ValueCapability
         shared_origins:$std::Option[std::List[Origin]]
         function_opt:mut$std::Option[common::Function]
@@ -6348,7 +6452,7 @@ impl TypeChecker {
             .get_mut
             .unwrap = value
 
-        mutable_payload duplicable field_name.as_str value.projected_aliases receiver_aliases
+        mutable_payload duplicable field_name.as_str value.borrow_aliases receiver_aliases
         projected_place shared_origins project_getter_origins = origins
         if duplicable then
             if origins.is_some then
@@ -7326,7 +7430,7 @@ impl TypeChecker {
         std::Option[std::String]::None = field
         CallResultUse::Value = getter_use
         std::Option[Place]::None = projected_place
-        std::List[Place]::new = receiver_aliases
+        false std::List[Place]::new ReceiverAliases = receiver_aliases
         ValueCapability::Shared = receiver_capability
         if
             operation StackOperation::Call(name _ result_use) is
@@ -7349,7 +7453,7 @@ impl TypeChecker {
             if field.clone std::Option::Some(field_name) is then
                 result_use copy = getter_use
                 receiver_value.capability = receiver_capability
-                receiver_value.projected_aliases.clone = receiver_aliases
+                receiver_value.direct_read receiver_value.borrow_aliases.clone ReceiverAliases = receiver_aliases
                 if receiver_value.place std::Option::Some(place) is then
                     field_name.as_str place.project = projected
                     projected.clone std::Option::Some = projected_place
@@ -7359,6 +7463,15 @@ impl TypeChecker {
                         .get_mut
                         .unwrap = stored_receiver
                     projected std::Option::Some = stored_receiver.place
+                elif receiver_aliases.places.is_empty ! then
+                    receiver_index self
+                        .stack
+                        .values
+                        .get_mut
+                        .unwrap = stored_receiver
+                    for alias in stored_receiver.borrow_aliases.iter_mut do
+                        field_name.clone alias.fields.push
+                    done
                 fi
             fi
         fi
@@ -8791,8 +8904,8 @@ impl TypeChecker {
                 .origins
                 .live
                 .clone = origins
-            if typ.is_shared_borrow then
-                false origins value.set_reborrow_access
+            if typ.is_borrow then
+                typ.is_exclusive_borrow origins value.set_reborrow_access
             fi
             if
                 origins.is_none value needs_storage_origin ||
@@ -9074,23 +9187,6 @@ impl TypeChecker {
         fi
     }
 
-    # Pending reads of the same binding can reborrow for consecutive calls,
-    # but a move would leave the earlier read holding the same exclusive borrow.
-    fn find_pending_read self:$TypeChecker source:$TypedValue -> std::Option[LoanConflict] {
-        for
-            pending in self
-                .stack
-                .values
-                .iter
-        do
-            if pending source.same_place pending.origins.live source.origins.live origins_equal && then
-                std::Option[Origin]::None pending self.ownership.make_stacked_loan_conflict
-                std::Option::Some return
-            fi
-        done
-        std::Option[LoanConflict]::None
-    }
-
     fn expect_assignment_value self:mut$TypeChecker expected:$common::Type target:$str {
         if
             expected.is_borrow ! self
@@ -9105,10 +9201,11 @@ impl TypeChecker {
         expected.clone std::Option::Some self.materialize_pending_lambda
         self.stack_pop_value = source
         self.diagnostics.error_count = errors_before
+        source.get_borrow_places = places
         self
             .stack
             .values
-            .length source.get_borrow_places expected self.report_argument_loan_conflict
+            .length places expected self.report_argument_loan_conflict
         source expected self.expect_value_type
         if expected.is_shared_borrow then
             return
@@ -9120,25 +9217,90 @@ impl TypeChecker {
 
         # A field projection lends through its receiver. Only a named exclusive
         # borrow transfers its binding to the destination.
-        if source.capability ValueCapability::Exclusive is ! then
-            return
+        if source.capability ValueCapability::Exclusive is then
+            places self.move_exclusive_borrows
         fi
-        source self.find_pending_read = pending_read
-        if source.place std::Option::Some(place) is else
-            return
+        if
+            target self
+                .ownership
+                .binding_loans
+                .has_str
+        then
+            # Once the binding changes, a pending read can no longer be
+            # checked against loans of its old value by name.
+            if target self.find_reassignment_conflict std::Option::Some(conflict) is then
+                conflict f"Cannot borrow `{target}` exclusively while it is borrowed" self.report_loan_conflict
+                return
+            fi
+            target self.stack.detach_reassigned_borrow
         fi
-        if place.fields.is_empty ! place.binding.as_str self.ownership.owner_is_moved || then
-            return
-        fi
-        if pending_read std::Option::Some(conflict) is then
-            conflict f"Cannot move `{place.binding}` while it is borrowed" self.report_loan_conflict
-            return
-        fi
-        place.binding.as_str self.current_location self.ownership.record_owner_move
-        place.binding.as_str self
-            .ownership
-            .binding_loans
-            .delete_str
+    }
+
+    fn find_reassignment_conflict self:$TypeChecker target:$str -> std::Option[LoanConflict] {
+        self
+            .stack
+            .values
+            .length = depth
+        std::List[std::String]::new = ignored
+        for index in depth 0 std::Range::new do
+            index self
+                .stack
+                .values
+                .get
+                .unwrap = pending
+            if pending.capability ValueCapability::Exclusive is ! then
+                continue
+            fi
+            for place in pending.get_borrow_places.iter do
+                if place.binding.as_str target == then
+                    index std::Option::Some ignored LoanAccess::Exclusive depth place self.find_conflicting_loan_except = conflict
+                    if conflict.is_some then
+                        conflict return
+                    fi
+                fi
+            done
+        done
+        std::Option[LoanConflict]::None
+    }
+
+    fn find_pending_read self:$TypeChecker place:$Place -> std::Option[LoanConflict] {
+        for
+            pending in self
+                .stack
+                .values
+                .iter
+        do
+            if pending.place std::Option::Some(read) is then
+                if place read.eq ! then
+                    continue
+                fi
+            elif pending.borrow_aliases place.is_in ! then
+                continue
+            fi
+            std::Option[Origin]::None pending self.ownership.make_stacked_loan_conflict std::Option::Some return
+        done
+        std::Option[LoanConflict]::None
+    }
+
+    fn move_exclusive_borrows self:mut$TypeChecker places:$std::List[Place] {
+        # Pending reads can reborrow for consecutive calls. Check them before
+        # transferring any binding, since a move would invalidate the read.
+        for place in places.iter do
+            if place.fields.is_empty place self.find_pending_read std::Option::Some(conflict) is && then
+                conflict f"Cannot move `{place.binding}` while it is borrowed" self.report_loan_conflict
+                return
+            fi
+        done
+        for place in places.iter do
+            if place.fields.is_empty ! place.binding.as_str self.ownership.owner_is_moved || then
+                continue
+            fi
+            place.binding.as_str self.current_location self.ownership.record_owner_move
+            place.binding.as_str self
+                .ownership
+                .binding_loans
+                .delete_str
+        done
     }
 
     pub fn check_assignment
@@ -10048,7 +10210,7 @@ impl TypeChecker {
                 op.location "Loop back-edge changes stack capability or origins"
                 common::ErrorKind::InvalidVariable self.diagnostics.record_error
             fi
-            if before.capability ValueCapability::Owned is ! before after.same_place ! && then
+            if before.capability ValueCapability::Owned is ! before after.same_borrow_storage ! && then
                 op.location "Loop back-edge changes borrowed stack storage"
                 common::ErrorKind::InvalidVariable self.diagnostics.record_error
             fi
@@ -17388,7 +17550,7 @@ impl TypeChecker {
         std::List[std::String]::new = ignored_bindings
         for place in argument_places.iter do
             if
-                ignored_bindings access before_arguments place
+                std::Option[u64]::None ignored_bindings access before_arguments place
                 self.find_conflicting_loan_except std::Option::Some(conflict) is
             then
                 if access LoanAccess::Shared is then "" else " exclusively" fi = qualifier
