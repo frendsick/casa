@@ -13,7 +13,8 @@ enum Shape {
 ```
 
 An enum must have at least one variant. Variant names are unique within the
-enum.
+enum. You cannot name a variant `_`. Casa reserves `_` for
+[wildcard patterns](control-flow.md#match-a-value).
 
 Enums can have type parameters:
 
