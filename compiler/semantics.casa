@@ -2315,11 +2315,42 @@ impl OwnershipChecker {
     }
 }
 
+# Explicit returns in a guard contribute to the enclosing function. Start
+# with its earlier returns, but collect new writes separately for merging.
+struct ReturnState {
+    types:                     TypedStack
+    has_types:                 bool
+    callables:                 std::List[std::Set[std::String]]
+    origins:                   std::List[ValueOrigins]
+    conservative_loop_returns: bool
+}
+
+impl ReturnState {
+    fn new -> ReturnState {
+        ReturnState {
+            types: TypedStack::new
+            has_types: false
+            callables: std::List[std::Set[std::String]]::new
+            origins: std::List[ValueOrigins]::new
+            conservative_loop_returns: false
+        }
+    }
+
+    fn snapshot self:$ReturnState -> ReturnState {
+        ReturnState {
+            types: self.types.snapshot
+            has_types: self.has_types
+            callables: self.callables.clone
+            origins: self.origins.clone
+            conservative_loop_returns: self.conservative_loop_returns
+        }
+    }
+}
+
 struct TypeChecker {
     stack:                      TypedStack
     parameters:                 std::List[common::Parameter]
-    return_types:               TypedStack
-    has_return_types:           bool
+    returns:                    ReturnState
     branched_stacks:            std::List[BranchFrame]
     current_location:           common::Location
     current_op_context:         std::String
@@ -2346,11 +2377,8 @@ struct TypeChecker {
     contextual_parameters:      std::List[common::Type]
     contextual_callables:       std::List[std::Set[std::String]]
     callable_bindings:          std::Map[std::String std::Set[std::String]]
-    return_callables:           std::List[std::Set[std::String]]
-    return_origin_summaries:    std::List[ValueOrigins]
     mutation_summaries:         std::Map[Origin ValueOrigins]
     has_raw_storage:            bool
-    conservative_loop_returns:  bool
     initialized_parameters:     std::Set[std::String]
     pending_lambdas:            std::Map[i64 std::String]
     active_calls:               std::Set[std::String]
@@ -3318,11 +3346,8 @@ impl TypeChecker {
         active_calls # active_calls
         std::Map[i64 std::String]::new # pending_lambdas
         std::Set[std::String]::new # initialized_parameters
-        false # conservative_loop_returns
         false # has_raw_storage
         std::Map[Origin ValueOrigins]::new # mutation_summaries
-        std::List[ValueOrigins]::new # return_origin_summaries
-        std::List[std::Set[std::String]]::new # return_callables
         std::Map[std::String std::Set[std::String]]::new # callable_bindings
         std::List[std::Set[std::String]]::new # contextual_callables
         std::List[common::Type]::new # contextual_parameters
@@ -3345,8 +3370,7 @@ impl TypeChecker {
         "".to_str # current_op_context
         common::empty_location # current_location
         std::List[BranchFrame]::new # branched_stacks
-        false # has_return_types
-        TypedStack::new # return_types
+        ReturnState::new # returns
         std::List[common::Parameter]::new # parameters
         TypedStack::new # stack
         TypeChecker
@@ -3670,7 +3694,7 @@ impl TypeChecker {
             then
                 # Symbolic callbacks can add dependencies on later iterations. Until
                 # loop summaries solve those equations, calls use the full contract.
-                true = self.conservative_loop_returns
+                true = self.returns.conservative_loop_returns
             fi
             expected_cleanup clone_runtime_origins = compared_cleanup
             pair
@@ -10904,20 +10928,32 @@ impl TypeChecker {
         if self.path_continues ! then
             return
         fi
-        if self.has_return_types ! then
-            self.stack self.return_types.restore
-            true = self.has_return_types
+        if self.returns.has_types ! then
+            self.stack self
+                .returns
+                .types
+                .restore
+            true = self.returns.has_types
             return
         fi
-        if self.return_types self.stack.equals then
-            self.stack self.return_types.merge_literals
+        if self.returns.types self.stack.equals then
+            self.stack self
+                .returns
+                .types
+                .merge_literals
         else
-            self.store self.stack self.return_types.unify_types = unified
+            self.store self.stack self
+                .returns
+                .types
+                .unify_types = unified
             if unified.is_empty then
                 self.current_location "Returning paths have incompatible stack effects"
                 common::ErrorKind::StackMismatch self.diagnostics.record_error
             else
-                unified self.return_types.set_types
+                unified self
+                    .returns
+                    .types
+                    .set_types
             fi
         fi
     }
@@ -10926,12 +10962,14 @@ impl TypeChecker {
         0 = index: u64
         while
             index self
-                .return_types
+                .returns
+                .types
                 .values
                 .length <
         do
             index self
-                .return_types
+                .returns
+                .types
                 .values
                 .get_mut
                 .unwrap = value
@@ -11519,7 +11557,7 @@ impl TypeChecker {
         fi
         self.merge_return_stack
         self.stack TypeChecker::collect_return_origin_summaries = returned_origins
-        returned_origins self.return_origin_summaries
+        returned_origins self.returns.origins
         TypeChecker::merge_return_origin_summaries
         0 = return_index: u64
         while
@@ -11547,7 +11585,7 @@ impl TypeChecker {
         do
             return_value.callables.clone returned_callables.push
         done
-        returned_callables self.return_callables TypeChecker::merge_return_callables
+        returned_callables self.returns.callables TypeChecker::merge_return_callables
         if function_opt std::Option::Some(function) is then
             function self.validate_capture_restoration
         fi
@@ -12133,6 +12171,92 @@ impl TypeChecker {
         end
     }
 
+    fn check_match_guard
+        self:mut$TypeChecker
+        guard_body:source_body::SourceBody
+        function_opt:mut$std::Option[common::Function]
+        op:$common::Op
+        match_scope:$block_scope::BlockScope
+        flow_before:mut$OwnershipFlow
+    {
+        self
+            .checks
+            .bindings
+            .declarations
+            .length = first_guard_binding
+        self.scope.snapshot = guard_scope
+        self.current_ownership_flow = guard_flow
+
+        # The guard inherits earlier returns but collects its own writes.
+        self.infer_parameters self.checks
+        self.active_calls.clone self.diagnostics self.store TypeChecker::new = guard_checker
+        self.facts_available = guard_checker.facts_available
+        self.current_trait_bounds.clone = guard_checker.current_trait_bounds
+        self.initialized_parameters.clone = guard_checker.initialized_parameters
+        self.returns.snapshot = guard_checker.returns
+        guard_scope = guard_checker.scope
+        guard_flow guard_checker.restore_ownership_flow
+        self.ownership guard_checker.ownership.inherit_move_locations
+        self.contextual_callables.clone = guard_checker.contextual_callables
+
+        VariableUses::new guard_body collect_source_variable_uses = variable_uses
+        variable_uses guard_checker.ownership.set_variable_uses
+        body_builder::Builder::new = guard_ops
+        std::List[common::Op]::new = pending
+        function_opt guard_ops pending guard_body guard_checker.check_source_sequence
+
+        guard_checker.path_continues = guard_continues
+        if guard_continues then
+            guard_checker.diagnostics op.location self.ownership
+            guard_checker.ownership.validate_guard_moves
+            op.location guard_checker.validate_match_guard_stack
+        fi
+
+        guard_ops guard_checker.ownership.attach_body_moves
+        first_guard_binding op guard_checker.close_guard_bindings
+
+        # A successful guard keeps the pattern bindings. A false guard
+        # discards them but retains writes made while evaluating the guard.
+        guard_checker.callable_bindings self.scope guard_checker.ownership.current_ownership_flow = arm_flow
+        guard_checker.callable_bindings match_scope guard_checker.ownership.current_ownership_flow = fallthrough_flow
+
+        guard_checker match
+            TypeChecker {
+                returns: guard_returns
+                has_raw_storage: raw_storage
+                mutation_summaries: mutations
+                facts_available: available
+                ordered_facts: dependencies
+            } => {
+                guard_returns = self.returns
+                raw_storage self.has_raw_storage || = self.has_raw_storage
+                mutations self.mutation_summaries TypeChecker::merge_mutation_summaries
+                available = self.facts_available
+                dependencies self.merge_dependencies
+            }
+        end
+
+        if guard_continues then
+            arm_flow self.restore_ownership_flow
+            fallthrough_flow flow_before.merge
+        fi
+        guard_ops self.checked_guards.push
+        if guard_continues ! then
+            false = self.path_continues
+        fi
+    }
+
+    fn close_guard_bindings self:mut$TypeChecker op:$common::Op first_binding:u64 {
+        if op.value common::OpValue::MatchArm(arm) is then
+            self.current_location.span = span
+            span.offset span.length + arm
+                .guard_end
+                .clone
+                .unwrap_or = guard_end
+            first_binding guard_end self.close_source_bindings
+        fi
+    }
+
     # Return the error checkpoint after completing the previous arm, so its
     # failures cannot invalidate this arm's independent pattern bindings.
     fn typecheck_match_op
@@ -12207,82 +12331,7 @@ impl TypeChecker {
             done
 
             if source_guard std::Option::Some(guard_body) is then
-                self
-                    .checks
-                    .bindings
-                    .declarations
-                    .length = first_guard_binding
-                self.scope.snapshot = guard_scope
-                self.current_ownership_flow = guard_flow
-                self.infer_parameters self.checks
-                self.active_calls.clone self.diagnostics self.store TypeChecker::new = guard_checker
-                self.facts_available = guard_checker.facts_available
-                self.current_trait_bounds.clone = guard_checker.current_trait_bounds
-                self.initialized_parameters.clone = guard_checker.initialized_parameters
-                self.return_types.snapshot = guard_checker.return_types
-                self.has_return_types = guard_checker.has_return_types
-                self.return_callables.clone = guard_checker.return_callables
-                self.return_origin_summaries.clone = guard_checker.return_origin_summaries
-                self.conservative_loop_returns = guard_checker.conservative_loop_returns
-                guard_scope = guard_checker.scope
-                guard_flow guard_checker.restore_ownership_flow
-                self.ownership guard_checker.ownership.inherit_move_locations
-                self.contextual_callables.clone = guard_checker.contextual_callables
-                VariableUses::new guard_body collect_source_variable_uses = variable_uses
-                variable_uses guard_checker.ownership.set_variable_uses
-                body_builder::Builder::new = guard_ops
-                std::List[common::Op]::new = pending
-                function_opt guard_ops pending guard_body guard_checker.check_source_sequence
-                guard_checker.path_continues = guard_continues
-                if guard_continues then
-                    guard_checker.diagnostics op.location self.ownership
-                    guard_checker.ownership.validate_guard_moves
-                    op.location guard_checker.validate_match_guard_stack
-                fi
-                guard_ops guard_checker.ownership.attach_body_moves
-                if op.value common::OpValue::MatchArm(arm) is then
-                    guard_checker
-                        .current_location
-                        .span
-                        .offset guard_checker
-                        .current_location
-                        .span
-                        .length +
-                    arm
-                        .guard_end
-                        .clone
-                        .unwrap_or = guard_end
-                    first_guard_binding guard_end guard_checker.close_source_bindings
-                fi
-                guard_checker.has_raw_storage = guard_has_raw_storage
-                guard_checker.return_types.snapshot = guard_return_types
-                guard_checker.has_return_types = guard_has_return_types
-                guard_checker.return_callables.clone = guard_return_callables
-                guard_checker.return_origin_summaries.clone = guard_return_origins
-                guard_checker.conservative_loop_returns = guard_conservative_loop_returns
-                guard_checker.mutation_summaries.clone = guard_mutations
-                guard_checker.callable_bindings self.scope guard_checker.ownership.current_ownership_flow = arm_flow
-                guard_checker.callable_bindings match_scope guard_checker.ownership.current_ownership_flow = fallthrough_flow
-                guard_checker.facts_available = guard_facts_available
-                guard_checker.into_semantic_dependencies = guard_dependencies
-                guard_return_types = self.return_types
-                guard_has_return_types = self.has_return_types
-                guard_return_callables = self.return_callables
-                guard_return_origins = self.return_origin_summaries
-                guard_conservative_loop_returns = self.conservative_loop_returns
-                guard_has_raw_storage self.has_raw_storage || = self.has_raw_storage
-                guard_mutations self.mutation_summaries TypeChecker::merge_mutation_summaries
-                if guard_continues then
-                    arm_flow self.restore_ownership_flow
-                    # A false guard still performs its writes before the next arm.
-                    fallthrough_flow match_ctx.flow_before.merge
-                fi
-                guard_facts_available = self.facts_available
-                guard_ops self.checked_guards.push
-                if guard_continues ! then
-                    false = self.path_continues
-                fi
-                guard_dependencies self.merge_dependencies
+                match_ctx.flow_before match_scope op function_opt guard_body self.check_match_guard
             fi
 
             errors_before_arm self.diagnostics.error_count == self.facts_available &&
@@ -14271,12 +14320,6 @@ impl TypeChecker {
         done
     }
 
-    fn into_semantic_dependencies self:TypeChecker -> std::List[SemanticDependency] {
-        self match
-            TypeChecker { ordered_facts: facts } => facts
-        end
-    }
-
     fn collect_pattern_dependency self:mut$TypeChecker value:$common::PatternValue {
         value match
             common::PatternValue::Struct(struct_pattern) => {
@@ -15450,7 +15493,7 @@ impl TypeChecker {
         if
             function.is_non_returning !
             declared.to_str.as_str "None -> None" != &&
-            0 inferred.return_types.length != self.has_return_types ! || &&
+            0 inferred.return_types.length != self.returns.has_types ! || &&
         then
             false = invalid_effect
             if 0 declared.type_vars.length != then
@@ -15533,7 +15576,7 @@ fn analyze_ops
         inputs ops.push_operation
     fi
     if function_opt std::Option::Some(checked_function) is then
-        checker.path_continues ! checker.has_return_types ! && = checked_function.is_non_returning
+        checker.path_continues ! checker.returns.has_types ! && = checked_function.is_non_returning
         checked_function.stack_effect checker.materialize_return_lambdas
         checked_function checker.resolve_declared_return_borrow_capabilities
         if checker.path_continues then
@@ -15542,12 +15585,12 @@ fn analyze_ops
         checked_function checker.resolve_declared_return_literals
     fi
 
-    if checker.has_return_types then
+    if checker.returns.has_types then
         checker.merge_return_stack
     fi
     if checker.path_continues then
         checker.stack TypeChecker::collect_return_origin_summaries = fallthrough_origins
-        fallthrough_origins checker.return_origin_summaries
+        fallthrough_origins checker.returns.origins
         TypeChecker::merge_return_origin_summaries
     fi
 
@@ -15598,8 +15641,11 @@ fn analyze_ops
 
     # Build inferred stack effect from every returning path.
     checker.stack.get_types = inferred_returns
-    if checker.has_return_types then
-        checker.return_types.get_types = inferred_returns
+    if checker.returns.has_types then
+        checker
+            .returns
+            .types
+            .get_types = inferred_returns
     fi
     inferred_returns checker.parameters.clone common::StackEffect::new = inferred
     if function_opt std::Option::Some(function) is then
@@ -15663,14 +15709,20 @@ fn analyze_ops
         value.callables.clone fallthrough_callables.push
     done
     if checker.path_continues then
-        fallthrough_callables checker.return_callables TypeChecker::merge_return_callables
+        fallthrough_callables checker.returns.callables TypeChecker::merge_return_callables
     fi
-    if checker.conservative_loop_returns then
-        std::List[ValueOrigins]::new = checker.return_origin_summaries
+    if checker.returns.conservative_loop_returns then
+        std::List[ValueOrigins]::new = checker.returns.origins
     fi
     checker.has_pending_execution
     checker.has_raw_storage checker.mutation_summaries.clone
-    checker.return_origin_summaries.clone checker.return_callables.clone
+    checker
+        .returns
+        .origins
+        .clone checker
+        .returns
+        .callables
+        .clone
     checker.ordered_facts.clone inferred
     checker.body_is_valid CheckedOperations
 }
