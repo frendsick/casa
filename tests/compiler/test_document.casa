@@ -706,6 +706,86 @@ fn assert_ranges_spell
     done
     f"ranges spelling `{name}` exist" 0 matched < test::assert_true
 }
+pub const SYMBOL_MODULE_FILE "/tmp/editor_symbol_module.casa"
+pub const SYMBOL_MODULE_SOURCE "pub const COUNT 2\npub fn answer -> i64 { COUNT }\nfn hidden { }\npub struct Item { pub x: i64 }\nstruct Hidden { pub x: i64 }\nimpl Item { pub fn read self:$Item -> i64 { self.x } fn private self:$Item -> i64 { self.x } }\npub trait Name { fn tag self:self -> i64 }"
+pub const SYMBOL_USER_SOURCE "import \"/tmp/editor_symbol_module.casa\" as a\nimport \"/tmp/editor_symbol_module.casa\" as b\nfn __casa_0__answer -> i64 { 1 }\nconst alias a::COUNT\nconst plus { b::COUNT 1 + }\na::COUNT b::Item = item:b::Item\nitem.read drop item.x drop\na::answer drop b::answer drop __casa_0__answer drop"
+
+fn test_visible_source_names {
+    "visible_source_names" test::test_start
+    SYMBOL_MODULE_SOURCE SYMBOL_MODULE_FILE SYMBOL_USER_SOURCE make_module_document = snapshot
+    "valid declarations" snapshot.is_incomplete ! test::assert_true
+    snapshot.get_index = index
+    "" 0 DOCUMENT_TEST_FILE index.find_completions match
+        document::ListAnswer::Complete(items) => {
+            for name in ["__casa_0__answer", "a::answer", "b::answer", "b::COUNT", "b::Name"].iter do
+                f"visible {name}" name items has_completion test::assert_true
+            done
+            for name in ["a::hidden", "b::Hidden", "b::Item::read"].iter do
+                f"hidden {name}" name items has_completion ! test::assert_true
+            done
+        }
+        _ => "scope completion available" false test::assert_true
+    end
+    SYMBOL_USER_SOURCE "item.read" str::find.unwrap 5 + = method
+    "." method DOCUMENT_TEST_FILE index.find_completions match
+        document::ListAnswer::Complete(items) => {
+            "public method" "read" items has_completion test::assert_true
+            "private method" "private" items has_completion ! test::assert_true
+        }
+        _ => "method completion available" false test::assert_true
+    end
+    "Item" ":" SYMBOL_USER_SOURCE "item:b::" str::find.unwrap 8 + DOCUMENT_TEST_FILE index assert_triggered_completion
+    "identifier punctuation" "a-b?" 4 "a-b?" document::extract_word_before test::assert_str_eq
+    "qualified type punctuation" "a::B-c?" 7 "a::B-c?" document::extract_type_before test::assert_str_eq
+    "type after leading colon" "b" 2 ":b" document::extract_type_before test::assert_str_eq
+    SYMBOL_USER_SOURCE "b::Item" str::find.unwrap = alias
+    "alias is not the declaration" alias DOCUMENT_TEST_FILE index.find_definition document::PointAnswer::Absent is test::assert_true
+    "field declaration and uses" 4 SYMBOL_USER_SOURCE "item.x" str::find.unwrap 5 + DOCUMENT_TEST_FILE index collect_reference_ranges.length test::assert_eq
+    "constant declaration and uses" 5 SYMBOL_USER_SOURCE "COUNT" str::find.unwrap DOCUMENT_TEST_FILE index collect_reference_ranges.length test::assert_eq
+    SYMBOL_USER_SOURCE "b::answer" str::find.unwrap 3 + = use
+    "aliases share a declaration" 3 use DOCUMENT_TEST_FILE index collect_reference_ranges.length test::assert_eq
+    use DOCUMENT_TEST_FILE index.find_hover match
+        document::PointAnswer::Known(hover) => "written alias" "fn b::answer -> i64" hover.content test::assert_str_eq
+        _ => "aliased function hover available" false test::assert_true
+    end
+    for spelling in ["$__casa_0__Hidden", "b::Hidden", "$b::Hidden"].iter do
+        f"import \"/tmp/editor_symbol_module.casa\" as b\n{spelling}::" = source
+        SYMBOL_MODULE_SOURCE SYMBOL_MODULE_FILE source.as_str make_module_document = damaged
+        "" ":" source.length DOCUMENT_TEST_FILE damaged.get_index assert_triggered_completion
+    done
+}
+
+fn test_alias_with_builtin_spelling {
+    "alias_with_builtin_spelling" test::test_start
+    "import \"/tmp/editor_symbol_module.casa\" as i64\nstruct Item {}\n1 i64::Item i64::Item::read print" = source
+    SYMBOL_MODULE_SOURCE SYMBOL_MODULE_FILE source make_module_document = snapshot
+    "valid aliased type" snapshot.is_incomplete ! test::assert_true
+    source "Item::read" str::find.unwrap DOCUMENT_TEST_FILE snapshot.get_index.find_definition match
+        document::PointAnswer::Known(location) => "imported receiver" SYMBOL_MODULE_FILE location.file test::assert_str_eq
+        _ => "imported receiver available" false test::assert_true
+    end
+}
+
+fn test_receiver_and_trait_with_same_spelling {
+    "receiver_and_trait_with_same_spelling" test::test_start
+    "import \"/tmp/editor_symbol_module.casa\" as d\nstruct Name {}\nimpl Name: d::Name { fn tag self:Name -> i64 { 2 } }\nName Name::tag print\nName d::Name::tag print\n&Name::tag drop" = source
+    SYMBOL_MODULE_SOURCE SYMBOL_MODULE_FILE source make_module_document = snapshot
+    "valid trait implementation" snapshot.is_incomplete ! test::assert_true
+    snapshot.get_index = index
+    for spelling in ["Name::tag print", "&Name::tag drop"].iter do
+        source spelling str::find.unwrap 1 + DOCUMENT_TEST_FILE index.find_definition match
+            document::PointAnswer::Known(location) => {
+                "receiver file" DOCUMENT_TEST_FILE location.file test::assert_str_eq
+                "receiver definition" source "Name {" str::find.unwrap location.offset test::assert_eq
+            }
+            _ => "receiver definition available" false test::assert_true
+        end
+    done
+    source "d::Name::tag" str::find.unwrap 3 + DOCUMENT_TEST_FILE index.find_definition match
+        document::PointAnswer::Known(location) => "trait file" SYMBOL_MODULE_FILE location.file test::assert_str_eq
+        _ => "trait definition available" false test::assert_true
+    end
+}
 
 fn test_qualified_body_names_use_type_segment {
     "qualified_body_names_use_type_segment" test::test_start
@@ -742,6 +822,13 @@ fn assert_member_use index:$document::EditorIndex name:$str declaration:u64 usag
         _ => f"`{name}` use definition available" false test::assert_true
     end
     f"`{name}` use hover" usage DOCUMENT_TEST_FILE index.find_hover document::PointAnswer::Known is test::assert_true
+}
+
+fn test_default_method_uses_trait_declaration {
+    "default_method_uses_trait_declaration" test::test_start
+    "trait T { fn answer self:self -> i64 { self drop 42 } }\nstruct Foo {}\nimpl Foo:T {}\nFoo {}.answer print" = source
+    source make_analyzed_document = snapshot
+    source "answer print" str::find.unwrap source "answer self" str::find.unwrap "answer" snapshot.get_index assert_member_use
 }
 
 fn test_members_after_type_arguments {
@@ -1667,6 +1754,10 @@ pub fn run_tests {
     test_commented_function_declaration
     test_qualified_completion_replacement
     test_lexical_recovery_and_type_reference_coverage
+    test_visible_source_names
+    test_alias_with_builtin_spelling
+    test_receiver_and_trait_with_same_spelling
+    test_default_method_uses_trait_declaration
     test_qualified_body_names_use_type_segment
     test_members_after_type_arguments
     test_members_with_type_argument_trivia

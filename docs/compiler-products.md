@@ -147,6 +147,13 @@ resolution, checking, and specialization frames own each body until they publish
 the completed result. Recursive calls can read a reserved signature while the
 body remains private to its frame.
 
+Each file binds its own declarations and direct imports. An import alias names
+a module by its source file. In `shapes::Point`, lookup follows `shapes` to
+that file and selects its `Point` declaration. Two aliases can select the same
+declaration. A missing binding retains the source spelling and lookup failure.
+An identifier such as `__casa_0__Point` must resolve in the current scope even
+if the compiler uses the same string for an imported declaration.
+
 Shared syntax retains unresolved struct, enum, trait, function, and
 implementation-block headers, including member types, generic parameters,
 derives, and signatures. It also retains body terms such as names, assignments,
@@ -340,35 +347,31 @@ compilation coverage for top-level symbols and body coverage for local bindings.
 A damaged construct cannot contribute an invented operation fact. Lexical token
 categories remain available after syntax rejection.
 
-Parsing retains each written struct or enum name with the declaration it
-resolved to. This covers signature, field, variant payload, receiver, binding, and
-type-argument annotations, struct literals and patterns, and enum variant patterns.
-A generic parameter that shadows a type name resolves to the parameter and adds no
-type reference. These names answer definition and references without hover text.
-An enum variant pattern, including the pattern of an `is` check, also retains its
-variant name. That name answers definition, references, and the same
-`Enum::Variant` hover as a variant expression.
-Reference ranges exclude borrow sigils, module prefixes, and type arguments. A
-qualified body name splits at its last `::`, so `Point` is the type in
-`shapes::Point::norm`. In an associated name with explicit type arguments, such
-as `Boxed[Item]::new`, lowering retains the member token location on the operation.
-The type reference retains the receiver location separately. Projection uses
-these recorded ranges for references and highlighting, including when comments
-or newlines separate the arguments and member.
-Type references use the same coverage and rename validation as other top-level symbols.
+Completion uses the declarations visible in the requested file. An imported
+module offers its public declarations under each direct alias. Member lookup
+uses the receiver recorded for the method or field accessor. A specialization
+refers back to its source declaration. A call to an inherited default method
+refers to its body in the trait.
 
-Trait names use the same type references. They cover trait bounds, supertraits,
-`impl` headers, `derives` clauses, and trait-qualified calls such as `Tagged::tag`,
-`Plain::Tagged::tag`, `Convert[i64]::convert`, and `&Token::Convert[i64]::convert`.
-A checked generic call keeps no trait name, so resolution retains the written trait
-segment of `Tagged::tag`. A qualified call resolves to a name such as
-`Plain::Tagged::tag` whether its source spells `Plain::tag`, `Tagged::tag`, or
-`Plain::Tagged::tag`. Projection selects the receiver or trait whose source name
-matches the written segment before the member. When a call spells both, as in
-`Plain::Tagged::tag`, the receiver segment has no type reference. Trait references
-use the same coverage and rename validation as struct and enum references. Rename
-also rejects a new type name that spells a builtin type, because trait positions
-accept it.
+Source construction records the declaration and span of each written type
+name in signatures, fields, variant payloads, bindings, type arguments, patterns,
+and implementation headers. It also records trait names in bounds, supertraits,
+and `derives` clauses. A generic parameter that shadows a type name resolves
+to the parameter and adds no type reference. Constants retain their references
+when evaluation replaces a name with its value.
+
+Reference ranges exclude borrow sigils, module prefixes, and type arguments.
+In `shapes::Point::norm`, `Point` and `norm` have separate definitions.
+In `Plain::Tagged::tag`, the editor can select the receiver, trait, or method
+even if the receiver and trait have the same source name. In
+`Boxed[Item]::new`, lowering keeps the member token on the operation, so
+comments and newlines before `new` do not affect its range. A variant pattern,
+including one in an `is` check, supports the same definition, references, and
+`Enum::Variant` hover as a variant expression.
+
+Type references use the same coverage and rename validation as other top-level
+symbols. Rename also rejects a new type name that spells a builtin type,
+because trait positions accept it.
 
 `workspace.casa` aggregates owned answers across fresh snapshots, retains exact
 source revisions, and validates proposed rename bindings through reanalysis.
