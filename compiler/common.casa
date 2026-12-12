@@ -1587,30 +1587,60 @@ pub fn make_array_type element:Type length:u64 -> Type {
     parameters ARRAY_TYPE.to_str GenericType::with_params Type::Generic
 }
 
-pub fn get_array_length_parameter array_type:$Type -> std::Option[ConstType] {
-    if array_type Type::Generic(generic) is then
-        if ARRAY_TYPE generic.base.as_str != 2 generic.params.length != || then
-            std::Option[ConstType]::None return
-        fi
-        if
-            1 generic
-                .params
-                .get
-                .unwrap Type::Const(length) is
-        then
-            length.value length.typ length.name.clone ConstType std::Option::Some return
-        fi
-    fi
-    std::Option[ConstType]::None
+pub struct ArrayParameters {
+    pub element: $Type
+    pub length:  $ConstType
 }
 
-# The concrete length of an `array[T N]` type, or None when the type is not an
-# array or its length is symbolic.
-pub fn get_concrete_array_length array_type:$Type -> std::Option[u64] {
-    if array_type get_array_length_parameter std::Option::Some(length) is then
-        if length.is_symbolic ! then
-            length.value u64::wrapping_from std::Option::Some return
+impl ArrayParameters {
+    pub fn from_arguments arguments:$std::List[Type] -> std::Option[ArrayParameters] {
+        if arguments.length 2 != then
+            std::Option[ArrayParameters]::None return
         fi
+        0 arguments.get.unwrap = element
+        if element Type::Const is then
+            std::Option[ArrayParameters]::None return
+        fi
+        if 1 arguments.get.unwrap Type::Const(length) is then
+            if BuiltinType::U64 length.fits_parameter then
+                length element ArrayParameters std::Option::Some return
+            fi
+        fi
+        std::Option[ArrayParameters]::None
+    }
+
+    pub fn concrete_length self:$ArrayParameters -> std::Option[u64] {
+        if self.length.is_symbolic then
+            std::Option[u64]::None return
+        fi
+        self.length.value u64::wrapping_from std::Option::Some
+    }
+}
+
+impl Type {
+    # Nominal declarations have separate identities. The bare array namespace
+    # and incomplete type hints have no element storage.
+    pub fn array_parameters self:$Type -> std::Option[ArrayParameters] {
+        if self Type::Generic(generic) is else
+            std::Option[ArrayParameters]::None return
+        fi
+        if generic.base.as_str ARRAY_TYPE != then
+            std::Option[ArrayParameters]::None return
+        fi
+        generic.params ArrayParameters::from_arguments
+    }
+
+    pub fn array_element_type self:$Type -> std::Option[Type] {
+        if self.array_parameters std::Option::Some(parameters) is then
+            parameters.element.clone std::Option::Some return
+        fi
+        std::Option[Type]::None
+    }
+}
+
+pub fn get_concrete_array_length array_type:$Type -> std::Option[u64] {
+    if array_type.array_parameters std::Option::Some(parameters) is then
+        parameters.concrete_length return
     fi
     std::Option[u64]::None
 }
@@ -1639,19 +1669,6 @@ pub fn apply_borrow_type target:Type prefix:$str -> Type {
 }
 
 impl Type {
-    pub fn array_element_type self:$Type -> std::Option[Type] {
-        if self Type::Generic(generic) is then
-            if ARRAY_TYPE generic.base.as_str == 2 generic.params.length == && then
-                0 generic
-                    .params
-                    .get
-                    .unwrap
-                    .clone std::Option::Some return
-            fi
-        fi
-        std::Option[Type]::None
-    }
-
     pub fn borrow_target self:$Type -> std::Option[Type] {
         if self Type::Generic(generic) is then
             if
@@ -2014,9 +2031,7 @@ impl Type {
             Type::Builtin(_) => {
                 true
             }
-            Type::Generic(generic) => {
-                0 generic.params.length == "array" generic.base.as_str == &&
-            }
+            Type::Generic(_) => self.array_parameters.is_some
             _ => {
                 false
             }
@@ -3029,6 +3044,7 @@ pub struct SymbolStore derives std::Clone {
     pub public_symbols:         std::Set[std::String]
     pub private_symbols:        std::Set[std::String]
     pub module_private_symbols: std::Set[std::String]
+    pub root_names:             std::Map[std::String std::String]
     source_names:               std::Map[std::String FileSourceNames]
     module_bindings:            std::Map[std::String std::Map[std::String SourceBinding]]
     module_stems:               std::Map[std::String std::String]
@@ -3207,9 +3223,10 @@ impl SymbolStore {
         aggregates:$std::Set[std::String]
     -> SymbolStore {
         self match
-            SymbolStore { functions: functions generated_recipes: recipes variables: variables structs: structs enums: enums source_names: source_names module_stems: module_stems } => {
+            SymbolStore { functions: functions generated_recipes: recipes variables: variables structs: structs enums: enums root_names: root_names source_names: source_names module_stems: module_stems } => {
                 SymbolStore::empty = store
                 variables = store.variables
+                root_names = store.root_names
                 source_names = store.source_names
                 module_stems = store.module_stems
                 for name in reachable.iter do
@@ -3250,6 +3267,9 @@ impl SymbolStore {
             name.to_str return
         fi
         name source_reference_head = head
+        if head self.root_names.has then
+            f"{name}@unbound" return
+        fi
         for entry in self.source_names.iter do
             for
                 module in entry
@@ -3338,6 +3358,7 @@ impl SymbolStore {
     }
 
     pub fn copy_source_names_from self:mut$SymbolStore source:$SymbolStore {
+        source.root_names.clone = self.root_names
         source.source_names.clone = self.source_names
         source.module_bindings.clone = self.module_bindings
         source.module_stems.clone = self.module_stems
@@ -3347,6 +3368,17 @@ impl SymbolStore {
     # Revisit if such modules appear together in one message.
     pub fn record_module_stem self:mut$SymbolStore prefix:$str path:$str {
         path module_stem prefix.to_str self.module_stems.set
+    }
+
+    # typeof keeps imported module identities. Restore only root names
+    # that needed a separate identity to avoid a collision.
+    pub fn format_runtime_type self:$SymbolStore typ:$Type -> std::String {
+        typ.format = name
+        if self.root_names.is_empty then
+            name return
+        fi
+        std::List[ModuleSourceName]::new self.root_names.clone FileSourceNames = root
+        std::Map[std::String std::String]::new name.as_str root.format_key
     }
 
     pub fn format_name_for_source self:$SymbolStore name:$str file:$str -> std::String {
@@ -3619,6 +3651,7 @@ impl SymbolStore {
         std::Map[std::String std::String]::new
         std::Map[std::String std::Map[std::String SourceBinding]]::new
         std::Map[std::String FileSourceNames]::new
+        std::Map[std::String std::String]::new
         std::Set[std::String]::new
         std::Set[std::String]::new
         std::Set[std::String]::new
@@ -3855,15 +3888,11 @@ fn has_copy_layout typ:$Type store:$SymbolStore visiting:mut$std::Set[std::Strin
         Type::Function(_) => false
         Type::TypeVar(_) => true
         Type::Generic(generic) => {
-            if ARRAY_TYPE generic.base.as_str == then
-                0 generic
-                    .params
-                    .get
-                    .unwrap = element
-                if element.is_borrow then
+            if typ.array_parameters std::Option::Some(parameters) is then
+                if parameters.element.is_borrow then
                     false return
                 fi
-                visiting store element has_copy_layout return
+                visiting store parameters.element has_copy_layout return
             fi
             if store typ find_drop_function_name.is_some then
                 false return
@@ -3894,7 +3923,7 @@ impl Type {
             builtin BuiltinType::Cstr != return
         fi
         if self Type::Generic(generic) is then
-            if ARRAY_TYPE generic.base.as_str != then
+            if self.array_parameters.is_none then
                 false = declared_copy
                 if generic.base store.structs.get std::Option::Some(shape) is then
                     STD_COPY_TRAIT shape.derived_traits string_list_contains = declared_copy
@@ -3992,11 +4021,14 @@ fn check_extern_struct_field
     if typ Type::Generic(generic) is else
         false return
     fi
-    if ARRAY_TYPE generic.base.as_str == then
-        if 2 generic.params.length != then
+    if typ.array_parameters std::Option::Some(parameters) is then
+        if parameters.concrete_length std::Option::Some(length) is else
             false return
         fi
-        visiting store typ check_extern_array_field return
+        if 0 length == then
+            false return
+        fi
+        visiting store parameters.element check_extern_struct_field return
     fi
     if store typ.is_extern_struct ! then
         false return
@@ -4277,33 +4309,24 @@ impl LayoutPlanner {
     }
 }
 
-pub fn array_type_layout
-    typ:$Type
-    generic:$GenericType
+fn array_type_layout
+    parameters:ArrayParameters
     store:$SymbolStore
     visiting:mut$std::Set[std::String]
 -> std::Option[TypeLayout] {
-    if 2 generic.params.length != then
+    if parameters.concrete_length std::Option::Some(length) is else
         std::Option[TypeLayout]::None return
     fi
-    if typ get_concrete_array_length std::Option::Some(length) is then
-        if
-            visiting store 0 generic
-                .params
-                .get
-                .unwrap type_layout std::Option::Some(element) is
-        then
-            if 0 length == then
-                1 1 TypeLayout std::Option::Some
-            elif MAX_LAYOUT_SIZE element.size / length < then
-                std::Option[TypeLayout]::None
-            else
-                element.alignment length element.size * TypeLayout std::Option::Some
-            fi
-            return
-        fi
+    if visiting store parameters.element type_layout std::Option::Some(element) is else
+        std::Option[TypeLayout]::None return
     fi
-    std::Option[TypeLayout]::None
+    if 0 length == then
+        1 1 TypeLayout std::Option::Some
+    elif MAX_LAYOUT_SIZE element.size / length < then
+        std::Option[TypeLayout]::None
+    else
+        element.alignment length element.size * TypeLayout std::Option::Some
+    fi
 }
 
 pub fn type_layout
@@ -4322,8 +4345,8 @@ pub fn type_layout
             WORD_SIZE WORD_SIZE TypeLayout std::Option::Some
         }
         Type::Generic(generic) => {
-            if ARRAY_TYPE generic.base.as_str == then
-                visiting store generic typ array_type_layout return
+            if typ.array_parameters std::Option::Some(parameters) is then
+                visiting store parameters array_type_layout return
             fi
             typ.format = type_name
             if type_name visiting.has then
@@ -4397,7 +4420,7 @@ impl Type {
                 VALUE_REPR_RAW std::Option::Some
             }
             Type::Generic(generic) => {
-                if ARRAY_TYPE generic.base.as_str == generic.base store.structs.has || then
+                if self.array_parameters.is_some generic.base store.structs.has || then
                     VALUE_REPR_INDIRECT std::Option::Some
                 elif generic.base store.enums.get std::Option::Some(casa_enum) is then
                     if casa_enum has_inner_values then
@@ -4665,23 +4688,6 @@ fn parse_function_type source:$str -> Type {
         fi
     fi
     fn_returns fn_params FunctionType Type::Function return
-}
-
-fn check_extern_array_field
-    typ:$Type
-    store:$SymbolStore
-    visiting:mut$std::Set[std::String]
--> bool {
-    if typ get_concrete_array_length std::Option::Some(length) is else
-        false return
-    fi
-    if 0 length == then
-        false return
-    fi
-    if typ.array_element_type std::Option::Some(element) is else
-        false return
-    fi
-    visiting store element check_extern_struct_field
 }
 
 impl FunctionType {
