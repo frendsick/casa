@@ -32,8 +32,8 @@ from `impl List` omits the body:
 pub fn push[T] self:mut$List[T] item:T
 ```
 
-`push` consumes `self`, then `item`. Its call form is `item numbers.push`. No `->` means
-the method produces no output. For a function with multiple outputs, the types after
+`push` consumes `self`, then `item`. Its call form is `item numbers.push`. A function
+with parameters and no `->` produces no output. For multiple outputs, the types after
 `->` use push order. The final output is on top.
 
 ## Stack effects
@@ -45,8 +45,8 @@ mut$List[T] T -> None
 ```
 
 Inputs are listed from the topmost consumed value downward. Outputs are listed
-in push order. `None` means that side of the effect is empty. It is not an
-`Option::None` value or a return type to write in a function signature.
+in push order. The compiler displays an empty side as `None`. In a function
+signature, `-> None` declares one output of a type named `None`.
 
 A stack snapshot uses a different convention: the top is on the right.
 Immediately before `subtract` runs above, the snapshot is `[3, 10]`.

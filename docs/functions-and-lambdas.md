@@ -26,12 +26,20 @@ fn square i64 -> i64 { dup * }
 6 square print # 36
 ```
 
-Omit `->` when a function pushes no result:
+Omit `->` when a function takes parameters and pushes no result.
 
 ```casa
 import "std"
 
 fn greet name:str { f"Hello, {name}!\n" print }
+```
+
+If you omit both the parameters and `->`, the compiler infers the outputs
+from the body. Use `->` alone to require an empty stack on return.
+
+```casa
+fn answer { 42 }
+fn greet -> { "Hello!" print }
 ```
 
 A function can push multiple results by listing each output type after `->`.
