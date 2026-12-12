@@ -1872,6 +1872,24 @@ struct CallBorrowOperand {
     parameter: $common::Parameter
 }
 
+impl CallBorrowOperand {
+    # A value passed by ownership carries its stored loans, but the call
+    # does not borrow the binding that supplied the value.
+    fn get_borrow_places self:$CallBorrowOperand -> std::List[Place] {
+        if self.typ.is_borrow then
+            self.value.get_borrow_places
+        else
+            std::List[Place]::new
+        fi
+    }
+}
+
+struct CallBorrowConflict {
+    first:          Place
+    second:         Place
+    both_exclusive: bool
+}
+
 struct MatchContext {
     before:                  TypedStack
     after:                   TypedStack
@@ -2228,40 +2246,42 @@ impl OwnershipChecker {
         std::Option::None
     }
 
-    # A returned borrow can have origins but no place. Check each argument's
-    # access against the other's loans. Two results may share a source and
-    # still be disjoint, as in a call to split (ADR-0107).
+    # Check each argument's direct access against the other's loans, including
+    # loans stored in owned values. Do not compare the loan sets to each other.
+    # Two results can share a source and still be disjoint (ADR-0107).
     fn find_call_borrow_conflict
         self:$OwnershipChecker
         first:$CallBorrowOperand
         second:$CallBorrowOperand
-    -> std::Option[std::Pair[Place Place]] {
+    -> std::Option[CallBorrowConflict] {
         if first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow || ! then
             std::Option::None return
         fi
-        first.value.get_borrow_places = first_places
-        second.value.get_borrow_places = second_places
+        first.get_borrow_places = first_places
+        second.get_borrow_places = second_places
         for place in first_places.iter do
             for other in second_places.iter do
                 if other place.overlaps then
-                    std::Pair { first: place.clone second: other.clone } std::Option::Some return
+                    CallBorrowConflict {
+                        first: place.clone
+                        second: other.clone
+                        both_exclusive: first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow &&
+                    } std::Option::Some return
                 fi
             done
-            if second.value.capability ValueCapability::Owned is then
-                continue
-            fi
             if
                 first.typ.is_exclusive_borrow place second
                     .value
                     .origins
                     .live self.find_conflicting_origin std::Option::Some(origin) is
             then
-                std::Pair { first: place.clone second: origin.place.clone } std::Option::Some return
+                CallBorrowConflict {
+                    first: place.clone
+                    second: origin.place.clone
+                    both_exclusive: first.typ.is_exclusive_borrow origin.exclusive &&
+                } std::Option::Some return
             fi
         done
-        if first.value.capability ValueCapability::Owned is then
-            std::Option::None return
-        fi
         for place in second_places.iter do
             if
                 second.typ.is_exclusive_borrow place first
@@ -2269,7 +2289,11 @@ impl OwnershipChecker {
                     .origins
                     .live self.find_conflicting_origin std::Option::Some(origin) is
             then
-                std::Pair { first: origin.place.clone second: place.clone } std::Option::Some return
+                CallBorrowConflict {
+                    first: origin.place.clone
+                    second: place.clone
+                    both_exclusive: origin.exclusive second.typ.is_exclusive_borrow &&
+                } std::Option::Some return
             fi
         done
         std::Option::None
@@ -2538,7 +2562,17 @@ impl OwnershipChecker {
         value:$TypedValue
         expected:$common::Type
     -> std::Option[std::List[Origin]] {
-        value.origins.live target merge_origins = target
+        if expected.is_shared_borrow then
+            # Weaken only this input's reborrow, leaving earlier fields intact.
+            value
+                .origins
+                .live
+                .clone = sources
+            false sources value.set_reborrow_access
+            sources target merge_origins = target
+        else
+            value.origins.live target merge_origins = target
+        fi
         if
             expected.is_borrow value
                 .origins
@@ -5817,15 +5851,19 @@ impl TypeChecker {
     -> std::Option[std::String] {
         if
             second first self.ownership.find_call_borrow_conflict
-            std::Option::Some(std::Pair { first: first_name second: second_name }) is
+            std::Option::Some(CallBorrowConflict {
+                first: first_name
+                second: second_name
+                both_exclusive: both_exclusive
+            }) is
         else
             std::Option::None return
         fi
-        if first_name second_name.eq first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow && && then
+        if first_name second_name.eq both_exclusive && then
             f"Cannot borrow `{self.scope first_name.format}` exclusively more than once in one call"
         elif first_name second_name.eq then
             f"Cannot borrow `{self.scope first_name.format}` exclusively while it is also borrowed in the same call"
-        elif first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow && then
+        elif both_exclusive then
             f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` exclusively in one call"
         else
             f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` while one is exclusive"
@@ -5872,7 +5910,7 @@ impl TypeChecker {
                 .unwrap = first_parameter
             first_parameter.typ = declared_first_type: $common::Type
             bindings declared_first_type.substitute = first_type
-            if first_type.is_borrow then
+            if first_type.has_unresolved_type_var self.store first_type get_borrow_shape 0 != || then
                 depth 1 - first_index - self
                     .stack
                     .values
@@ -5896,7 +5934,7 @@ impl TypeChecker {
                         .values
                         .get
                         .unwrap = second_value
-                    if second_type.is_borrow ! then
+                    if second_type.has_unresolved_type_var self.store second_type get_borrow_shape 0 != || ! then
                         1 += second_index
                         continue
                     fi
@@ -8952,7 +8990,7 @@ impl TypeChecker {
 
     fn expect_assignment_value self:mut$TypeChecker expected:$common::Type target:$str {
         if
-            expected.is_exclusive_borrow ! self
+            expected.is_borrow ! self
                 .stack
                 .values
                 .is_empty ||
@@ -8969,6 +9007,9 @@ impl TypeChecker {
             .values
             .length source.get_borrow_places expected self.report_argument_loan_conflict
         source expected self.expect_value_type
+        if expected.is_shared_borrow then
+            return
+        fi
         # A for loop stores a borrowed iterator in a temporary for repeated next calls.
         if errors_before self.diagnostics.error_count != target self.scope.is_temporary || then
             return
@@ -13171,7 +13212,7 @@ impl TypeChecker {
             self.current_location "Generic callback field hides a borrowed result in a type parameter"
             common::ErrorKind::TypeMismatch self.diagnostics.record_error
         fi
-        if resolved_expected.is_exclusive_borrow then
+        if resolved_expected.is_borrow then
             self
                 .stack
                 .values
