@@ -139,10 +139,12 @@ pub struct ModuleContext {
     pub constructed_headers:   std::Set[std::String]
     pub rejected_declarations: std::Map[std::String u64]
     pub rejected_references:   std::Map[std::String u64]
+    array_arity:               u64
 }
 
 impl ModuleContext {
     pub fn new -> ModuleContext {
+        0
         std::Map[std::String u64]::new std::Map[std::String u64]::new std::Set[std::String]::new
         std::Map[std::String common::SourceBinding]::new std::Set[std::String]::new std::Set[std::String]::new
         std::Set[std::String]::new ModuleContext
@@ -636,20 +638,35 @@ pub fn keyword_to_op_value keyword_kind:$common::KeywordKind -> std::Option[comm
     end
 }
 
+struct TypeBinding {
+    name:     std::String
+    constant: std::Option[common::BuiltinType]
+}
+
 pub struct NameResolver {
     pub tokens:          $std::List[common::Token]
     pub names:           std::Map[std::String common::SourceBinding]
-    pub type_bindings:   std::List[std::String]
+    type_bindings:       std::List[TypeBinding]
+    array_arity:         u64
     pub module_prefixes: std::List[std::String]
 }
 
 impl NameResolver {
     pub fn new tokens:$std::List[common::Token] -> NameResolver {
-        std::List[std::String]::new std::List[std::String]::new std::Map[std::String common::SourceBinding]::new tokens NameResolver
+        std::List[std::String]::new 0 std::List[TypeBinding]::new std::Map[std::String common::SourceBinding]::new tokens NameResolver
     }
 
-    pub fn copy_module_prefixes self:mut$NameResolver prefixes:$std::Map[std::String std::String] {
-        for prefix in prefixes.iter do
+    fn copy_module_scope self:mut$NameResolver parser:$Parser {
+        parser.current_module.array_arity = self.array_arity
+        for
+            binding in parser
+                .store
+                .root_names
+                .iter
+        do
+            binding.first.clone self.module_prefixes.push
+        done
+        for prefix in parser.source_prefixes.iter do
             prefix.second.clone self.module_prefixes.push
         done
     }
@@ -663,9 +680,24 @@ impl NameResolver {
         done
     }
 
+    fn find_type_binding self:$NameResolver name:$str -> std::Option[$TypeBinding] {
+        self.type_bindings.length = index
+        while index 0 > do
+            1 -= index
+            index self
+                .type_bindings
+                .get
+                .unwrap = binding
+            if name binding.name.as_str == then
+                binding std::Option::Some return
+            fi
+        done
+        std::Option[$TypeBinding]::None
+    }
+
     pub fn resolve_name self:$NameResolver name:$str -> std::String {
         name common::source_reference_head = head
-        if head.as_str self.type_bindings common::string_list_contains then
+        if head.as_str self.find_type_binding.is_some then
             name.to_str return
         fi
         if self.names name common::resolve_source_name std::Option::Some(resolved) is then
@@ -801,8 +833,13 @@ fn resolve_type_head
         std::String::new "" common::Type::Unknown std::Option::Some return
     fi
 
-    if base.as_str resolver.type_bindings common::string_list_contains then
-        borrow_prefix base.clone common::Type::TypeVar common::apply_borrow_type = resolved
+    if base.as_str resolver.find_type_binding std::Option::Some(binding) is then
+        if binding.constant std::Option::Some(builtin) is then
+            builtin copy base.clone common::ConstType::symbolic common::Type::Const
+        else
+            base.clone common::Type::TypeVar
+        fi
+        borrow_prefix swap common::apply_borrow_type = resolved
         base borrow_prefix resolved std::Option::Some return
     fi
 
@@ -819,12 +856,6 @@ fn resolve_type_head
         base borrow_prefix constant_type std::Option::Some return
     fi
 
-    if
-        common::TokenKind::Identifier token.kind == base store.builtins.has ! &&
-        base.as_str "@unbound" str::ends_with ! &&
-    then
-        token.value.as_str common::path_name_spans.name copy base.as_str token state.record_type_reference
-    fi
     base borrow_prefix std::Option[common::Type]::None
 }
 
@@ -846,8 +877,28 @@ fn resolve_parsed_type
         fi
         typ return
     fi
+    std::List[common::Type]::new = parameters
     if parsed.arguments std::Option::Some(arguments) is then
         false store state resolver arguments.parameters resolve_parsed_arguments = parameters
+        # A local declaration owns the bare name and nominal applications.
+        # array[T N] with a constant N still names the built-in array.
+        if common::ARRAY_TYPE resolver.names.has_str then
+            if
+                token.value.as_str f"{borrow_prefix}{common::ARRAY_TYPE}".as_str ==
+                parameters.length resolver.array_arity !=
+                parameters common::ArrayParameters::from_arguments.is_some || &&
+            then
+                common::ARRAY_TYPE.to_str = base
+            fi
+        fi
+    fi
+    if
+        common::TokenKind::Identifier token.kind == base store.builtins.has ! &&
+        base.as_str "@unbound" str::ends_with ! &&
+    then
+        token.value.as_str common::path_name_spans.name copy base.as_str token state.record_type_reference
+    fi
+    if parsed.arguments std::Option::Some(arguments) is then
         if "fn" base.as_str == then
             std::List[common::Type]::new = returns
             for result in arguments.returns.iter do
@@ -1428,7 +1479,7 @@ fn resolve_generic_parameters
         if token.value.as_str seen.has_str then
             token.location f"Duplicate type variable `{token.value}`" common::ErrorKind::DuplicateName parser.state.record_error_string
         fi
-        token.value.clone resolver.type_bindings.push
+        std::Option[common::BuiltinType]::None = constant
         token.value.clone names.push
         token.value.clone seen.add
         if parameter.constant.is_some then
@@ -1436,8 +1487,11 @@ fn resolve_generic_parameters
                 parser.state resolver token parameter resolve_constant_parameter std::Option::Some(builtin) is
             then
                 builtin token.value.clone constants.set
+                builtin std::Option::Some = constant
             fi
-        elif 0 parameter.bounds.length != then
+        fi
+        constant token.value.clone TypeBinding resolver.type_bindings.push
+        if parameter.constant.is_none 0 parameter.bounds.length != && then
             resolver token parameter parser resolve_parameter_bounds token.value.clone trait_bounds.set
         fi
     done
@@ -2617,7 +2671,7 @@ fn resolve_simple_parameters
             .unwrap
             .value
             .clone = name
-        name.clone resolver.type_bindings.push
+        std::Option[common::BuiltinType]::None name.clone TypeBinding resolver.type_bindings.push
         name names.push
         if 0 parameter.bounds.length != then
             # Source construction tokens omit trivia, so the colon follows the name.
@@ -3521,8 +3575,11 @@ pub fn type_is_known_inhabited
     fi
     typ match
         common::Type::Generic(generic) => {
-            if common::ARRAY_TYPE generic.base.as_str == then
-                inhabited store typ generic is_array_known_inhabited
+            if typ.array_parameters std::Option::Some(parameters) is then
+                if parameters.concrete_length std::Option::Some(0) is then
+                    true return
+                fi
+                inhabited store parameters.element type_is_known_inhabited
             elif generic.base store.structs.has generic.base store.enums.has || then
                 generic.base inhabited.has
             else
@@ -3680,16 +3737,8 @@ pub fn copy_representation_is_eligible
     if typ common::Type::Builtin(common::BuiltinType::Str) is then
         true return
     fi
-    if typ common::Type::Generic(generic) is then
-        if common::ARRAY_TYPE generic.base.as_str == then
-            if 2 generic.params.length != then
-                false return
-            fi
-            visiting store trait_bounds 0 generic
-                .params
-                .get
-                .unwrap copy_field_is_eligible return
-        fi
+    if typ.array_parameters std::Option::Some(parameters) is then
+        visiting store trait_bounds parameters.element copy_field_is_eligible return
     fi
     typ match
         common::Type::Builtin(builtin) => {
@@ -3740,7 +3789,7 @@ pub fn copy_field_is_eligible
     if typ common::Type::Generic(generic) is then
         if
             generic.base store.structs.has generic.base store.enums.has ||
-            common::ARRAY_TYPE generic.base.as_str == ||
+            typ.array_parameters.is_some ||
         then
             common::STD_COPY_TRAIT.to_str common::GenericType::new common::Type::Generic = copy_type
             if store trait_bounds copy_type typ rules::type_has_satisfying_trait_impl_with_bounds ! then
@@ -4668,7 +4717,7 @@ impl Parser {
                 prefix.as_str 1 prefix.length 1 - str::substring = prefix
             fi
             prefix.as_str common::source_reference_head = head
-            if head.as_str resolver.type_bindings common::string_list_contains then
+            if head.as_str resolver.find_type_binding.is_some then
                 return
             fi
             prefix.as_str resolver.resolve_name = resolved
@@ -5633,7 +5682,7 @@ impl Parser {
             .current_module
             .names
             .clone = resolver.names
-        self.source_prefixes resolver.copy_module_prefixes
+        self resolver.copy_module_scope
         for term in root_body.iter do
             self.state.reset_store_mutation
             ops.length = ops_before
@@ -7058,6 +7107,14 @@ impl Parser {
         module_prefix:$str
         names:mut$std::Map[std::String common::SourceBinding]
     {
+        if
+            declaration.name.as_str common::ARRAY_TYPE ==
+            declaration.header std::Option::Some(grammar::DeclarationHeader::Aggregate(aggregate)) is &&
+        then
+            if aggregate.parameters std::Option::Some(parameters) is then
+                parameters.parameters.length = self.current_module_mut.array_arity
+            fi
+        fi
         declaration.name.as_str module_prefix namespace_name = identity
         self.state.diagnostics declaration.location false identity common::SourceBinding declaration.name.clone
         names set_module_source_name
@@ -7122,9 +7179,9 @@ impl Parser {
         imported.location identity.as_str path.as_str self.import_module
     }
 
-    # Keep root semantic keys disjoint when a root spelling resembles a loaded module key.
+    # Keep root declarations distinct from imported names and the built-in array.
     fn reserve_root_names
-        self:$Parser
+        self:mut$Parser
         names:mut$std::Map[std::String common::SourceBinding]
         declarations:$std::List[grammar::DeclarationSyntax]
     {
@@ -7145,12 +7202,23 @@ impl Parser {
             1 += index
         done
         for declaration in declarations.iter do
+            common::ARRAY_TYPE declaration.name.as_str ==
+            declaration.header std::Option::Some(grammar::DeclarationHeader::Aggregate(_)) is &&
+            = conflicts
             for module in self.source_prefixes.iter do
                 if declaration.name.as_str module.second.as_str str::starts_with then
-                    false f"{root_prefix}{declaration.name}" common::SourceBinding declaration.name.clone names.set
+                    true = conflicts
                     break
                 fi
             done
+            if conflicts then
+                f"{root_prefix}{declaration.name}" = identity
+                declaration.name.clone identity.clone self
+                    .store
+                    .root_names
+                    .set
+                false identity common::SourceBinding declaration.name.clone names.set
+            fi
         done
     }
 
@@ -7410,7 +7478,7 @@ impl Parser {
             fi
         done
         tokens NameResolver::new = constant_resolver
-        self.source_prefixes constant_resolver.copy_module_prefixes
+        self constant_resolver.copy_module_scope
         0 = import_index: u64
         for declaration in parsed.declarations.iter do
             while import_index parsed.imports.length < do
@@ -7538,7 +7606,7 @@ impl Parser {
             .current_module
             .names
             .clone = resolver.names
-        self.source_prefixes resolver.copy_module_prefixes
+        self resolver.copy_module_scope
         for declaration in declarations.iter do
             if
                 declaration.first_token tokens
@@ -7633,26 +7701,6 @@ impl Parser {
             fi
         done
     }
-}
-
-fn is_array_known_inhabited
-    generic:$common::GenericType
-    typ:$common::Type
-    store:$common::SymbolStore
-    inhabited:$std::Set[std::String]
--> bool {
-    if typ common::get_concrete_array_length std::Option::Some(length) is then
-        if 0 length == then
-            true return
-        fi
-    fi
-    if 0 generic.params.length == then
-        false return
-    fi
-    inhabited store 0 generic
-        .params
-        .get
-        .unwrap type_is_known_inhabited
 }
 
 impl common::CasaStruct {
