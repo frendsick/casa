@@ -638,9 +638,16 @@ pub fn keyword_to_op_value keyword_kind:$common::KeywordKind -> std::Option[comm
     end
 }
 
+enum TypeBindingKind {
+    Variable
+    Constant(common::BuiltinType)
+    TraitSelf
+    DefaultReceiver
+}
+
 struct TypeBinding {
-    name:     std::String
-    constant: std::Option[common::BuiltinType]
+    name: std::String
+    kind: TypeBindingKind
 }
 
 pub struct NameResolver {
@@ -695,9 +702,21 @@ impl NameResolver {
         std::Option[$TypeBinding]::None
     }
 
+    # The implicit receiver binds only an unqualified type. A module can
+    # still be imported as self and referenced as self::Name.
+    fn has_reference_binding self:$NameResolver name:$str head:$str -> bool {
+        if head self.find_type_binding std::Option::Some(binding) is else
+            false return
+        fi
+        binding.kind match
+            TypeBindingKind::TraitSelf | TypeBindingKind::DefaultReceiver => name "::" str::contains !
+            _ => true
+        end
+    }
+
     pub fn resolve_name self:$NameResolver name:$str -> std::String {
         name common::source_reference_head = head
-        if head.as_str self.find_type_binding.is_some then
+        if head.as_str name self.has_reference_binding then
             name.to_str return
         fi
         if self.names name common::resolve_source_name std::Option::Some(resolved) is then
@@ -843,11 +862,11 @@ fn resolve_type_head
     fi
 
     if base.as_str resolver.find_type_binding std::Option::Some(binding) is then
-        if binding.constant std::Option::Some(builtin) is then
-            builtin copy base.clone common::ConstType::symbolic common::Type::Const
-        else
-            base.clone common::Type::TypeVar
-        fi
+        binding.kind match
+            TypeBindingKind::Variable | TypeBindingKind::DefaultReceiver => base.clone common::Type::TypeVar
+            TypeBindingKind::Constant(builtin) => builtin copy base.clone common::ConstType::symbolic common::Type::Const
+            TypeBindingKind::TraitSelf => common::Type::TraitSelf
+        end
         borrow_prefix swap apply_borrow_prefix = resolved
         base borrow_prefix resolved std::Option::Some return
     fi
@@ -1489,7 +1508,7 @@ fn resolve_generic_parameters
         if token.value.as_str seen.has_str then
             token.location f"Duplicate type variable `{token.value}`" common::ErrorKind::DuplicateName parser.state.record_error_string
         fi
-        std::Option[common::BuiltinType]::None = constant
+        TypeBindingKind::Variable = binding_kind
         token.value.clone names.push
         token.value.clone seen.add
         if parameter.constant.is_some then
@@ -1497,10 +1516,10 @@ fn resolve_generic_parameters
                 parser.state resolver token parameter resolve_constant_parameter std::Option::Some(builtin) is
             then
                 builtin token.value.clone constants.set
-                builtin std::Option::Some = constant
+                builtin TypeBindingKind::Constant = binding_kind
             fi
         fi
-        constant token.value.clone TypeBinding resolver.type_bindings.push
+        binding_kind token.value.clone TypeBinding resolver.type_bindings.push
         if parameter.constant.is_none 0 parameter.bounds.length != && then
             resolver token parameter parser resolve_parameter_bounds token.value.clone trait_bounds.set
         fi
@@ -2682,7 +2701,7 @@ fn resolve_simple_parameters
             .unwrap
             .value
             .clone = name
-        std::Option[common::BuiltinType]::None name.clone TypeBinding resolver.type_bindings.push
+        TypeBindingKind::Variable name.clone TypeBinding resolver.type_bindings.push
         name names.push
         if 0 parameter.bounds.length != then
             # Source construction tokens omit trivia, so the colon follows the name.
@@ -2750,6 +2769,7 @@ fn construct_trait
 -> common::CasaTrait {
     resolver.type_bindings.length = inherited_bindings
     "trait" parser.state resolver parsed.parameters resolve_simple_parameters = type_params
+    TypeBindingKind::TraitSelf common::TRAIT_SELF_TYPE.to_str TypeBinding resolver.type_bindings.push
     std::List[common::TraitBound]::new = supertraits
     for parsed_bound in parsed.supertraits.iter do
         parser.store parser.state resolver parsed_bound resolve_parsed_bound = bound
@@ -2800,13 +2820,13 @@ fn construct_trait
         "trait method" parser.state resolver function.parameters resolve_simple_parameters = method_type_vars
         "Unexpected token in trait method parameter list" parser.store parser.state resolver function.signature resolve_signature = effect
         type_params common::string_list_to_set = type_variables
-        common::TRAIT_SELF_TYPE type_variables.add_str
         for variable in method_type_vars.iter do
             variable.clone type_variables.add
         done
         type_variables effect common::canonicalize_stack_effect_type_vars
         std::Option[std::String]::None = default_function
         if function.body std::Option::Some(body) is then
+            common::TRAIT_SELF_TYPE type_variables.add_str
             type_params type_variables effect body name_token declaration resolver parser parse_default_method = default_function
         fi
         inherited_method_bindings resolver.restore_type_bindings
@@ -2829,7 +2849,10 @@ fn parse_default_method
 -> std::Option[std::String] {
     declaration.name.as_str resolver.resolve_name = trait_name
     f"{trait_name}::{method_token.value}" = default_name
-    effect.clone = default_effect
+    # The trait keeps TraitSelf. Its default body is checked as an ordinary
+    # generic function with a bound receiver variable (ADR-0164).
+    TypeBindingKind::DefaultReceiver common::TRAIT_SELF_TYPE.to_str TypeBinding resolver.type_bindings.push
+    common::TRAIT_SELF_TYPE.to_str common::Type::TypeVar effect common::resolve_trait_stack_effect = default_effect
     type_vars.clone = default_effect.type_vars
     std::List[common::Type]::new = arguments
     for parameter in type_parameters.iter do
@@ -3307,12 +3330,7 @@ impl LanguageTraitMethod {
             false return
         fi
         for parameter in effect.parameters.iter do
-            if parameter.typ.borrow_target std::Option::Some(target) is then
-                target.is_self_type
-            else
-                parameter.typ.is_self_type
-            fi = is_self_parameter
-            if is_self_parameter ! then
+            if parameter.typ.dereference common::Type::TraitSelf is ! then
                 false return
             fi
         done
@@ -3324,7 +3342,7 @@ impl LanguageTraitMethod {
             LanguageTraitMethod::Operator => result_type common::make_bool_type.eq
             LanguageTraitMethod::Hashing => result_type common::make_i64_type.eq
             LanguageTraitMethod::Formatting => result_type common::make_string_type.eq
-            LanguageTraitMethod::Cloning => result_type.is_self_type
+            LanguageTraitMethod::Cloning => result_type common::Type::TraitSelf is
             LanguageTraitMethod::Comparison | LanguageTraitMethod::PartialComparison => {
                 common::STD_ORDERING_TYPE.to_str common::GenericType::new common::Type::Generic = ordering_type
                 if self LanguageTraitMethod::Comparison is then
@@ -3608,7 +3626,7 @@ pub fn type_is_known_inhabited
         }
         common::Type::Unknown | common::Type::Placeholder | common::Type::Missing => true
         common::Type::IntegerLiteral | common::Type::FloatLiteral => true
-        common::Type::TypeVar(_) => true
+        common::Type::TraitSelf | common::Type::TypeVar(_) => true
         common::Type::Builtin(_) => true
         common::Type::Function(_) => true
         common::Type::Const(_) => true
@@ -3762,7 +3780,7 @@ pub fn copy_representation_is_eligible
         common::Type::Unknown | common::Type::Placeholder | common::Type::Missing => false
         common::Type::IntegerLiteral | common::Type::FloatLiteral => false
         common::Type::Borrow(access _) => access common::BorrowAccess::Shared is
-        common::Type::Function(_) | common::Type::Const(_) => false
+        common::Type::TraitSelf | common::Type::Function(_) | common::Type::Const(_) => false
         common::Type::TypeVar(type_variable) => {
             if type_variable trait_bounds.get std::Option::Some(bounds) is else
                 false return
@@ -4730,7 +4748,7 @@ impl Parser {
                 prefix.as_str 1 prefix.length 1 - str::substring = prefix
             fi
             prefix.as_str common::source_reference_head = head
-            if head.as_str resolver.find_type_binding.is_some then
+            if head.as_str prefix.as_str resolver.has_reference_binding then
                 return
             fi
             prefix.as_str resolver.resolve_name = resolved
