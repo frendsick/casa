@@ -74,7 +74,7 @@ came from.
 ## Cascade errors
 
 The compiler can continue after some failures so that it can report more than
-one problem. A missing stack value is represented internally as `<missing>`.
+one problem. Diagnostics show a missing stack value as `<missing>`.
 If a later diagnostic contains `<missing>`, fix the earlier underflow first.
 The later diagnostic will often disappear.
 
