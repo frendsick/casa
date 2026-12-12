@@ -791,21 +791,30 @@ fn validate_type_literal token:$common::Token state:mut$ParseState -> bool {
     true
 }
 
+fn apply_borrow_prefix
+    target:common::Type
+    prefix:std::Option[common::BorrowAccess]
+-> common::Type {
+    if prefix std::Option::Some(access) is then
+        access target common::apply_borrow_type return
+    fi
+    target
+}
+
 # Share type-name lookup and literal validation with parsed declaration types.
 fn resolve_type_head
     token:$common::Token
     resolver:$NameResolver
     state:mut$ParseState
     store:$common::SymbolStore
--> std::String str std::Option[common::Type] {
-    "" = borrow_prefix
+-> std::String std::Option[common::BorrowAccess] std::Option[common::Type] {
     std::String::new = base
     if "fn" token.value.as_str == then
         "fn".to_str = base
     else
         token = base_token
         if state base_token validate_type_literal ! then
-            std::String::new "" common::Type::Unknown std::Option::Some return
+            std::String::new std::Option[common::BorrowAccess]::None common::Type::Unknown std::Option::Some return
         fi
         if
             common::TokenKind::Identifier base_token.kind !=
@@ -818,19 +827,19 @@ fn resolve_type_head
             base_token.location f"Type `{base_token.value}` is not defined in this module" common::ErrorKind::UndefinedName state.record_error_string
         fi
     fi
-    if base.as_str "mut$" str::starts_with then
-        common::EXCLUSIVE_BORROW_TYPE = borrow_prefix
-        base.length = base_length
-        base.as_str 4 base_length 4 - str::substring = base
-    elif base.as_str "$" str::starts_with then
-        common::SHARED_BORROW_TYPE = borrow_prefix
-        base.length = base_length
-        base.as_str 1 base_length 1 - str::substring = base
-    fi
-    if base.as_str "$" str::starts_with base.as_str "mut$" str::starts_with || then
-        token.location "Nested borrow qualifiers are not supported" common::ErrorKind::Syntax
-        state.record_error
-        std::String::new "" common::Type::Unknown std::Option::Some return
+    base.as_str common::parse_borrow_prefix = borrow_prefix
+    if borrow_prefix std::Option::Some(access) is then
+        access.sigil.length = prefix_length
+        base.as_str prefix_length base.length prefix_length - str::substring = base
+        if base.is_empty then
+            token.location "Expected type name" common::ErrorKind::UnexpectedToken state.record_error
+            base borrow_prefix common::Type::Unknown std::Option::Some return
+        fi
+        if base.as_str common::parse_borrow_prefix.is_some then
+            token.location "Nested borrow qualifiers are not supported" common::ErrorKind::Syntax
+            state.record_error
+            std::String::new borrow_prefix common::Type::Unknown std::Option::Some return
+        fi
     fi
 
     if base.as_str resolver.find_type_binding std::Option::Some(binding) is then
@@ -839,7 +848,7 @@ fn resolve_type_head
         else
             base.clone common::Type::TypeVar
         fi
-        borrow_prefix swap common::apply_borrow_type = resolved
+        borrow_prefix swap apply_borrow_prefix = resolved
         base borrow_prefix resolved std::Option::Some return
     fi
 
@@ -883,8 +892,9 @@ fn resolve_parsed_type
         # A local declaration owns the bare name and nominal applications.
         # array[T N] with a constant N still names the built-in array.
         if common::ARRAY_TYPE resolver.names.has_str then
+            if borrow_prefix std::Option::Some(access) is then access.sigil else "" fi = sigil
             if
-                token.value.as_str f"{borrow_prefix}{common::ARRAY_TYPE}".as_str ==
+                token.value.as_str f"{sigil}{common::ARRAY_TYPE}".as_str ==
                 parameters.length resolver.array_arity !=
                 parameters common::ArrayParameters::from_arguments.is_some || &&
             then
@@ -904,14 +914,14 @@ fn resolve_parsed_type
             for result in arguments.returns.iter do
                 store state resolver result resolve_parsed_type returns.push
             done
-            borrow_prefix returns parameters common::FunctionType common::Type::Function common::apply_borrow_type return
+            borrow_prefix returns parameters common::FunctionType common::Type::Function apply_borrow_prefix return
         fi
         if 0 parameters.length == then
             common::empty_location f"Expected type parameter inside `{base}[...]`" common::ErrorKind::UnexpectedToken state.record_error_string
         fi
-        borrow_prefix parameters base common::GenericType::with_params common::Type::Generic common::apply_borrow_type return
+        borrow_prefix parameters base common::GenericType::with_params common::Type::Generic apply_borrow_prefix return
     fi
-    borrow_prefix base.as_str common::parse_type_str common::apply_borrow_type
+    borrow_prefix base.as_str common::parse_type_str apply_borrow_prefix
 }
 
 # Separators are legal in trait bounds. Other applied types diagnose them in place.
@@ -1833,7 +1843,7 @@ fn make_derived_borrow_method
     std::List[common::Parameter]::new = parameters
     std::List[common::Variable]::new = variables
     std::List[common::Op]::new = ops
-    common::SHARED_BORROW_TYPE aggregate.receiver.clone common::apply_borrow_type = borrowed_receiver
+    common::BorrowAccess::Shared aggregate.receiver.clone common::apply_borrow_type = borrowed_receiver
     for parameter_name in parameter_names.iter do
         parameter_name.clone borrowed_receiver.clone common::Parameter::named parameters.push
         borrowed_receiver.clone parameter_name.clone common::StorageOrigin::Temporary common::Variable variables.push
@@ -2204,9 +2214,6 @@ pub fn set_derived_method
 }
 
 pub fn does_derived_clone_type_require_var typ:$common::Type type_var:$str -> bool {
-    if typ.is_borrow then
-        false return
-    fi
     typ match
         common::Type::TypeVar(_) | common::Type::Const(_) => type_var typ.type_contains_var
         common::Type::Generic(generic) => {
@@ -2235,9 +2242,6 @@ pub fn does_derived_clone_type_require_var typ:$common::Type type_var:$str -> bo
 }
 
 pub fn does_type_contain_exclusive_borrow typ:$common::Type -> bool {
-    if typ.is_shared_borrow then
-        false return
-    fi
     if typ.is_exclusive_borrow then
         true return
     fi
@@ -2540,7 +2544,7 @@ pub fn create_member_accessor
         .set
 
     std::List[common::Parameter]::new = getter_params
-    "".to_str common::SHARED_BORROW_TYPE param_type.clone common::apply_borrow_type common::Parameter::named getter_params.push
+    "".to_str common::BorrowAccess::Shared param_type.clone common::apply_borrow_type common::Parameter::named getter_params.push
     std::List[common::Type]::new = getter_returns
     member_type.clone getter_returns.push
     getter_returns getter_params common::StackEffect::new = getter_stack_effect
@@ -2570,7 +2574,7 @@ pub fn create_member_accessor
         .set
 
     std::List[common::Parameter]::new = setter_params
-    "".to_str common::EXCLUSIVE_BORROW_TYPE param_type.clone common::apply_borrow_type common::Parameter::named setter_params.push
+    "".to_str common::BorrowAccess::Exclusive param_type.clone common::apply_borrow_type common::Parameter::named setter_params.push
     "".to_str member_type.clone common::Parameter::named setter_params.push
     std::List[common::Type]::new = setter_returns
     setter_returns setter_params common::StackEffect::new = setter_stack_effect
@@ -3011,7 +3015,9 @@ pub fn overlap_type_contains
     if resolved.clone common::Type::TypeVar(name) is then
         type_variable name.as_str == return
     fi
-    if resolved common::Type::Generic(generic) is then
+    if resolved common::Type::Borrow(_ target) is then
+        bindings target.get type_variable overlap_type_contains return
+    elif resolved common::Type::Generic(generic) is then
         for parameter in generic.params.iter do
             if bindings parameter type_variable overlap_type_contains then
                 true return
@@ -3062,6 +3068,12 @@ pub fn unify_trait_impl_types
     fi
     if resolved_second common::Type::TypeVar(second_variable) is then
         bindings resolved_first second_variable.as_str bind_overlap_type return
+    fi
+    if resolved_first common::Type::Borrow(access first_target) is then
+        if access resolved_second.borrow_target_for std::Option::Some(second_target) is else
+            false return
+        fi
+        bindings first_target.get.clone second_target unify_trait_impl_types return
     fi
     if resolved_first common::Type::Generic(first_generic) is then
         if resolved_second common::Type::Generic(second_generic) is then
@@ -3580,10 +3592,8 @@ pub fn type_is_known_inhabited
     store:$common::SymbolStore
     inhabited:$std::Set[std::String]
 -> bool {
-    if typ.borrow_target std::Option::Some(target) is then
-        inhabited store target type_is_known_inhabited return
-    fi
     typ match
+        common::Type::Borrow(_ target) => inhabited store target.get type_is_known_inhabited
         common::Type::Generic(generic) => {
             if typ.array_parameters std::Option::Some(parameters) is then
                 if parameters.concrete_length std::Option::Some(0) is then
@@ -3739,12 +3749,6 @@ pub fn copy_representation_is_eligible
     store:$common::SymbolStore
     visiting:mut$std::Set[std::String]
 -> bool {
-    if typ.is_shared_borrow then
-        true return
-    fi
-    if typ.is_exclusive_borrow then
-        false return
-    fi
     if typ common::Type::Builtin(common::BuiltinType::Str) is then
         true return
     fi
@@ -3757,6 +3761,7 @@ pub fn copy_representation_is_eligible
         }
         common::Type::Unknown | common::Type::Placeholder | common::Type::Missing => false
         common::Type::IntegerLiteral | common::Type::FloatLiteral => false
+        common::Type::Borrow(access _) => access common::BorrowAccess::Shared is
         common::Type::Function(_) | common::Type::Const(_) => false
         common::Type::TypeVar(type_variable) => {
             if type_variable trait_bounds.get std::Option::Some(bounds) is else
@@ -3958,7 +3963,7 @@ fn make_clone_function
     origin:common::FunctionOrigin
 -> FunctionSource {
     std::List[common::Parameter]::new = parameters
-    common::SHARED_BORROW_TYPE trait_impl.receiver.clone common::apply_borrow_type = receiver
+    common::BorrowAccess::Shared trait_impl.receiver.clone common::apply_borrow_type = receiver
     "self".to_str receiver common::Parameter::named parameters.push
     std::List[common::Type]::new = returns
     trait_impl.receiver.clone returns.push

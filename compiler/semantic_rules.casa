@@ -14,6 +14,9 @@ pub fn rewrite_type_const_params
                 typ.clone
             fi
         }
+        common::Type::Borrow(access target) => {
+            access const_params target.get rewrite_type_const_params common::apply_borrow_type
+        }
         common::Type::Generic(generic) => {
             if 0 generic.params.length == then
                 if generic.base const_params.get_copy std::Option::Some(bare_builtin) is then
@@ -164,6 +167,24 @@ pub struct MethodSemantics derives std::Clone {
     pub stack_effect:  common::StackEffect
 }
 
+fn unify_type_lists
+    first:$std::List[common::Type]
+    second:$std::List[common::Type]
+    store:$common::SymbolStore
+-> std::Option[std::List[common::Type]] {
+    if first.length second.length != then
+        std::Option[std::List[common::Type]]::None return
+    fi
+    std::List[common::Type]::new = unified
+    for pair in second.iter first.list_iter.zip do
+        if store pair.second pair.first unify_type std::Option::Some(value) is else
+            std::Option[std::List[common::Type]]::None return
+        fi
+        value unified.push
+    done
+    unified std::Option::Some
+}
+
 pub fn unify_generic_type_parameters
     type_a:$common::Type
     type_b:$common::Type
@@ -187,22 +208,35 @@ pub fn unify_generic_type_parameters
     if type_b.type_params std::Option::Some(parameters_b) is else
         type_a.clone std::Option::Some return
     fi
-    if parameters_a.length parameters_b.length != then
+    if store parameters_b parameters_a unify_type_lists std::Option::Some(unified) is else
         std::Option[common::Type]::None return
     fi
-    std::List[common::Type]::new = unified
-    for pair in parameters_b.iter parameters_a.list_iter.zip do
-        store pair.second pair.first unify_type match
-            std::Option::Some(value) => value unified.push
-            std::Option::None => {
-                std::Option[common::Type]::None return
-            }
-        end
-    done
     if type_a.base std::Option::Some(base) is else
         std::Option[common::Type]::None return
     fi
     unified base common::GenericType::with_params common::Type::Generic std::Option::Some
+}
+
+# Only compare slots of the two signatures here. During ordinary generic
+# inference, T and $T can refer to parameters from different declarations.
+fn unify_function_slots
+    first:$std::List[common::Type]
+    second:$std::List[common::Type]
+    store:$common::SymbolStore
+-> std::Option[std::List[common::Type]] {
+    for pair in second.iter first.list_iter.zip do
+        if pair.first.is_borrow pair.second.is_borrow != then
+            if
+                pair.first.dereference pair
+                    .second
+                    .dereference
+                    .eq
+            then
+                std::Option[std::List[common::Type]]::None return
+            fi
+        fi
+    done
+    store second first unify_type_lists
 }
 
 pub fn unify_type
@@ -239,6 +273,35 @@ pub fn unify_type
     fi
     # Join matching structures before choosing a symbolic side. A nested parameter
     # must not replace the established outer structure of the other branch.
+    if type_a common::Type::Borrow(access target) is then
+        if access type_b.borrow_target_for std::Option::Some(other) is else
+            std::Option[common::Type]::None return
+        fi
+        if store other target.get unify_type std::Option::Some(unified) is else
+            std::Option[common::Type]::None return
+        fi
+        access unified common::apply_borrow_type std::Option::Some return
+    fi
+    if type_b.is_borrow then
+        std::Option[common::Type]::None return
+    fi
+    # A symbolic callback still fixes the access required by each input and result.
+    if
+        type_a common::Type::Function(first) is
+        type_b common::Type::Function(second) is &&
+    then
+        if
+            store second.parameters first.parameters unify_function_slots std::Option::Some(parameters) is
+        else
+            std::Option[common::Type]::None return
+        fi
+        if
+            store second.return_types first.return_types unify_function_slots std::Option::Some(returns) is
+        else
+            std::Option[common::Type]::None return
+        fi
+        returns parameters common::FunctionType common::Type::Function std::Option::Some return
+    fi
     if type_a.base std::Option::Some(first_base) is then
         if type_b.base std::Option::Some(second_base) is then
             if first_base second_base == then
@@ -519,7 +582,7 @@ pub fn fixed_operation_stack_effect operation:$common::OpValue -> std::Option[co
                 common::make_ptr_type common::StackEffect::from_parameter_type
             }
             common::OpValue::Panic => {
-                common::SHARED_BORROW_TYPE common::make_str_type common::apply_borrow_type
+                common::BorrowAccess::Shared common::make_str_type common::apply_borrow_type
                 common::StackEffect::from_parameter_type
             }
             common::OpValue::PtrIntoRaw => {
@@ -527,7 +590,7 @@ pub fn fixed_operation_stack_effect operation:$common::OpValue -> std::Option[co
             }
             common::OpValue::PtrFromRef => {
                 common::make_ptr_type
-                common::SHARED_BORROW_TYPE resolved_type.clone common::apply_borrow_type
+                common::BorrowAccess::Shared resolved_type.clone common::apply_borrow_type
                 common::StackEffect::from_unary_types
             }
             common::OpValue::PtrRead(target) => {
@@ -539,12 +602,12 @@ pub fn fixed_operation_stack_effect operation:$common::OpValue -> std::Option[co
                 std::Option::Some return
             }
             common::OpValue::PtrAsRef(target) => {
-                common::SHARED_BORROW_TYPE target.clone common::apply_borrow_type
+                common::BorrowAccess::Shared target.clone common::apply_borrow_type
                 common::make_ptr_type common::StackEffect::from_unary_types
                 std::Option::Some return
             }
             common::OpValue::PtrAsMut(target) => {
-                common::EXCLUSIVE_BORROW_TYPE target.clone common::apply_borrow_type
+                common::BorrowAccess::Exclusive target.clone common::apply_borrow_type
                 common::make_ptr_type common::StackEffect::from_unary_types
                 std::Option::Some return
             }
@@ -580,7 +643,7 @@ pub fn fixed_operation_stack_effect operation:$common::OpValue -> std::Option[co
             }
             common::OpValue::Copy => {
                 common::empty_stack_effect = effect
-                common::SHARED_BORROW_TYPE resolved_type.clone common::apply_borrow_type
+                common::BorrowAccess::Shared resolved_type.clone common::apply_borrow_type
                 = borrowed_type
                 "value for `copy`" borrowed_type effect.add_named_parameter
                 resolved_type.clone effect.return_types.push
@@ -706,14 +769,11 @@ pub fn find_semantic_method_function
     receiver:$common::Type
     store:$common::SymbolStore
 -> std::Option[std::String] {
-    receiver.clone = receiver_type
-    method_name receiver_type.make_method_key = exact_name
+    method_name receiver.make_method_key = exact_name
     if exact_name.as_str store.get_function std::Option::Some(function) is then
         function.name.clone std::Option::Some return
     fi
-    if receiver.borrow_target std::Option::Some(target) is then
-        target.clone = receiver_type
-    fi
+    receiver.dereference = receiver_type
     method_name receiver_type.make_method_key = function_name
     if function_name.as_str store.get_function std::Option::Some(function) is then
         function.name.clone std::Option::Some return
@@ -778,6 +838,11 @@ pub fn bind_semantic_type_arguments
             fi
             if name bindings.has ! then
                 actual.clone name.clone bindings.set
+            fi
+        }
+        common::Type::Borrow(access target) => {
+            if access actual.borrow_target_for std::Option::Some(actual_target) is then
+                bindings actual_target target.get bind_semantic_type_arguments
             fi
         }
         common::Type::Generic(expected_generic) => {
@@ -880,6 +945,12 @@ pub fn bind_trait_impl_type
             actual.clone type_variable.clone bindings.set
             true
         }
+        common::Type::Borrow(access target) => {
+            if access actual.borrow_target_for std::Option::Some(actual_target) is else
+                false return
+            fi
+            bindings actual_target target.get bind_trait_impl_type
+        }
         common::Type::Generic(pattern_generic) => {
             if actual common::Type::Generic(actual_generic) is else
                 false return
@@ -915,6 +986,7 @@ pub fn resolve_trait_impl_bound
 pub fn trait_impl_receiver_may_match pattern:$common::Type actual:$common::Type -> bool {
     pattern match
         common::Type::TypeVar(_) => true
+        common::Type::Borrow(access _) => access actual.borrow_target_for.is_some
         common::Type::Generic(pattern_generic) => {
             if actual common::Type::Generic(actual_generic) is else
                 false return
@@ -1633,10 +1705,7 @@ pub fn resolve_qualified_method_semantics
     receiver:$common::Type
     store:$common::SymbolStore
 -> std::Option[MethodSemantics] {
-    receiver.clone = receiver_type
-    if receiver_type.borrow_target std::Option::Some(target) is then
-        target.clone = receiver_type
-    fi
+    receiver.dereference = receiver_type
     qualifier.clone std::Option::Some = qualifier_opt
     store qualifier_opt receiver_type method_name resolve_trait_method_semantics_for
 }
@@ -1648,10 +1717,7 @@ pub fn resolve_qualified_method_semantics_with_bounds
     function_opt:$std::Option[common::Function]
     store:$common::SymbolStore
 -> std::Option[MethodSemantics] {
-    receiver.clone = receiver_type
-    if receiver_type.borrow_target std::Option::Some(target) is then
-        target.clone = receiver_type
-    fi
+    receiver.dereference = receiver_type
     if function_opt std::Option::Some(function) is then
         qualifier.clone std::Option::Some = qualifier_opt
         store function qualifier_opt receiver_type method_name resolve_bound_method_semantics = bound_method_opt
@@ -1668,10 +1734,7 @@ pub fn collect_method_qualifiers
     store:$common::SymbolStore
     file:$str
 -> std::List[std::String] {
-    receiver.clone = receiver_type
-    if receiver.borrow_target std::Option::Some(target) is then
-        target.clone = receiver_type
-    fi
+    receiver.dereference = receiver_type
     std::List[std::String]::new = result
     std::Set[std::String]::new = seen
     for trait_impl in receiver_type store.get_trait_impl_candidates_for_receiver do
@@ -1698,10 +1761,7 @@ pub fn resolve_method_semantics
     function_opt:$std::Option[common::Function]
     store:$common::SymbolStore
 -> std::Option[MethodSemantics] {
-    receiver.clone = receiver_type
-    if receiver.borrow_target std::Option::Some(target) is then
-        target.clone = receiver_type
-    fi
+    receiver.dereference = receiver_type
     if function_opt std::Option::Some(function) is then
         store function std::Option[common::Type]::None receiver_type method_name resolve_bound_method_semantics = bound_method_opt
         bound_method_opt match
@@ -2007,23 +2067,13 @@ pub fn pattern_binding_type
     binding_type:common::Type
     binding_is_copy:bool
 -> common::Type {
-    if subject_type.is_borrow ! binding_is_copy || then
+    if binding_is_copy then
         binding_type return
     fi
-    binding_type.clone = target
-    subject_type.is_shared_borrow = shared
-    if binding_type.borrow_target std::Option::Some(borrowed_target) is then
-        borrowed_target.clone = target
-        if binding_type.is_shared_borrow then
-            true = shared
-        fi
+    if subject_type common::Type::Borrow(access _) is then
+        access binding_type common::apply_borrow_type return
     fi
-    if shared then
-        common::SHARED_BORROW_TYPE
-    else
-        common::EXCLUSIVE_BORROW_TYPE
-    fi
-    target common::apply_borrow_type
+    binding_type
 }
 
 pub fn identity_generic_bindings effect:$common::StackEffect -> std::Map[std::String common::Type] {

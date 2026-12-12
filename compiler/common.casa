@@ -1280,8 +1280,6 @@ impl Function {
 # Constants
 pub const MATCH_WILDCARD "_"
 pub const TRAIT_SELF_TYPE "self"
-pub const SHARED_BORROW_TYPE "$"
-pub const EXCLUSIVE_BORROW_TYPE "mut$"
 pub const ARRAY_TYPE "array"
 pub const ARRAY_GET_FUNCTION "array::get"
 pub const STD_NAMESPACE "__casa_std__"
@@ -1577,6 +1575,30 @@ impl ConstType {
     }
 }
 
+pub enum BorrowAccess derives std::Copy std::Eq {
+    Shared
+    Exclusive
+}
+
+pub fn parse_borrow_prefix source:$str -> std::Option[BorrowAccess] {
+    if source "mut$" str::starts_with then
+        BorrowAccess::Exclusive std::Option::Some return
+    fi
+    if source "$" str::starts_with then
+        BorrowAccess::Shared std::Option::Some return
+    fi
+    std::Option[BorrowAccess]::None
+}
+
+impl BorrowAccess {
+    pub fn sigil self:$BorrowAccess -> str {
+        self match
+            BorrowAccess::Shared => "$"
+            BorrowAccess::Exclusive => "mut$"
+        end
+    }
+}
+
 pub enum Type derives std::Clone {
     # Unset declarations and invalid source types have no type yet.
     Unknown
@@ -1588,6 +1610,7 @@ pub enum Type derives std::Clone {
     IntegerLiteral
     FloatLiteral
     Builtin(BuiltinType)
+    Borrow(BorrowAccess std::Shared[Type])
     Generic(GenericType)
     Function(FunctionType)
     TypeVar(std::String)
@@ -1669,54 +1692,44 @@ pub fn parse_generic_params source:$str -> std::List[Type] {
     params
 }
 
-pub fn apply_borrow_type target:Type prefix:$str -> Type {
-    if "" prefix == then
-        target return
-    fi
-    if target.borrow_target std::Option::Some(borrowed_target) is then
-        if SHARED_BORROW_TYPE prefix == target.is_shared_borrow || then
-            SHARED_BORROW_TYPE borrowed_target.clone apply_borrow_type return
+# Substitution can reborrow an existing borrow. Shared access at either
+# level restricts the result to shared access (ADR-0109).
+pub fn apply_borrow_type target:Type access:BorrowAccess -> Type {
+    if target Type::Borrow(previous inner) is then
+        if previous BorrowAccess::Shared is then
+            inner previous Type::Borrow return
         fi
-        EXCLUSIVE_BORROW_TYPE borrowed_target.clone apply_borrow_type return
+        inner access Type::Borrow return
     fi
-    std::List[Type]::new = parameters
-    target parameters.push
-    parameters prefix.to_str GenericType::with_params Type::Generic
+    target std::Shared::new access Type::Borrow
 }
 
 impl Type {
-    pub fn borrow_target self:$Type -> std::Option[Type] {
-        if self Type::Generic(generic) is then
-            if
-                generic.base.as_str SHARED_BORROW_TYPE ==
-                generic.base.as_str EXCLUSIVE_BORROW_TYPE == ||
-                generic.params.length 1 == &&
-            then
-                0 generic
-                    .params
-                    .get
-                    .unwrap
-                    .clone std::Option::Some return
+    pub fn borrow_target self:$Type -> std::Option[$Type] {
+        if self Type::Borrow(_ target) is then
+            target.get std::Option[$Type]::Some return
+        fi
+        std::Option[$Type]::None
+    }
+
+    pub fn dereference self:$Type -> $Type { self self.borrow_target.unwrap_or }
+
+    pub fn borrow_target_for self:$Type access:BorrowAccess -> std::Option[$Type] {
+        if self Type::Borrow(actual target) is then
+            if actual access == then
+                target.get std::Option[$Type]::Some return
             fi
         fi
-        std::Option[Type]::None
+        std::Option[$Type]::None
     }
 
-    pub fn is_shared_borrow self:$Type -> bool {
-        if self Type::Generic(generic) is then
-            generic.base.as_str SHARED_BORROW_TYPE == 1 generic.params.length == && return
-        fi
-        false
-    }
+    pub fn is_shared_borrow self:$Type -> bool { self Type::Borrow(BorrowAccess::Shared _) is }
 
     pub fn is_exclusive_borrow self:$Type -> bool {
-        if self Type::Generic(generic) is then
-            generic.base.as_str EXCLUSIVE_BORROW_TYPE == 1 generic.params.length == && return
-        fi
-        false
+        self Type::Borrow(BorrowAccess::Exclusive _) is
     }
 
-    pub fn is_borrow self:$Type -> bool { self.is_shared_borrow self.is_exclusive_borrow || }
+    pub fn is_borrow self:$Type -> bool { self Type::Borrow is }
 
     pub fn get_integer_min self:$Type -> str {
         if self Type::Builtin(builtin) is then
@@ -1781,21 +1794,8 @@ impl Type {
                     }
                 end
             }
+            Type::Borrow(access target) => f"{access.sigil}{target.get.format}"
             Type::Generic(generic) => {
-                if generic.base.as_str SHARED_BORROW_TYPE == 1 generic.params.length == && then
-                    f"${0 generic
-                        .params
-                        .get
-                        .unwrap
-                        .format}" return
-                fi
-                if generic.base.as_str EXCLUSIVE_BORROW_TYPE == 1 generic.params.length == && then
-                    f"mut${0 generic
-                        .params
-                        .get
-                        .unwrap
-                        .format}" return
-                fi
                 if 0 generic.params.length == then
                     generic.base.clone return
                 fi
@@ -1887,6 +1887,7 @@ impl Type {
                 fi
                 self.clone
             }
+            Type::Borrow(access target) => access bindings target.get.substitute apply_borrow_type
             Type::Generic(generic) => {
                 generic.base = base: $std::String
                 if 0 generic.params.length == then
@@ -1899,13 +1900,6 @@ impl Type {
                 for param in generic.params.iter do
                     bindings param.substitute new_params.push
                 done
-                if
-                    base.as_str SHARED_BORROW_TYPE ==
-                    base.as_str EXCLUSIVE_BORROW_TYPE == ||
-                    1 new_params.length == &&
-                then
-                    base.as_str new_params.pop.unwrap apply_borrow_type return
-                fi
                 new_params base.clone GenericType::with_params Type::Generic
             }
             Type::Function(fn_type) => {
@@ -1948,6 +1942,7 @@ impl Type {
             Type::Const(const_type) => {
                 const_type.argument ConstArgument::Symbolic is
             }
+            Type::Borrow(_ target) => target.get.has_unresolved_type_var
             Type::Generic(generic) => {
                 for param in generic.params.iter do
                     if param.has_unresolved_type_var then
@@ -1990,6 +1985,7 @@ impl Type {
                     ConstArgument::Concrete(_) => false
                 end
             }
+            Type::Borrow(_ target) => type_var target.get.type_contains_var
             Type::Generic(generic) => {
                 for param in generic.params.iter do
                     if type_var param.type_contains_var then
@@ -2068,15 +2064,19 @@ impl Type {
     pub fn is_float_literal self:$Type -> bool { self Type::FloatLiteral is }
 
     pub fn match_base self:$Type -> std::String {
-        if self Type::Generic(generic) is then
-            generic.base.clone
-        else
-            self.format
-        fi
+        self match
+            Type::Borrow(access _) => access.sigil.to_str
+            Type::Generic(generic) => generic.base.clone
+            _ => self.format
+        end
     }
 
     pub fn has_unresolved self:$Type -> bool {
         self match
+            Type::Borrow(_ target) => {
+                target.get = inner
+                inner.is_unknown_placeholder inner.has_unresolved ||
+            }
             Type::Generic(generic) => generic.has_unresolved
             Type::Function(fn_type) => fn_type.has_unresolved
             _ => false
@@ -2125,6 +2125,12 @@ impl Type {
                     false
                 fi
             }
+            Type::Borrow(access target) => {
+                if access other.borrow_target_for std::Option::Some(actual) is else
+                    false return
+                fi
+                actual target.get.eq
+            }
             Type::Generic(g_self) => {
                 if other Type::Generic(g_other) is else
                     false return
@@ -2167,6 +2173,9 @@ pub fn canonicalize_type_var typ:$Type type_vars:$std::Set[std::String] -> Type 
             else
                 name.clone GenericType::new Type::Generic
             fi
+        }
+        Type::Borrow(access target) => {
+            access type_vars target.get canonicalize_type_var apply_borrow_type
         }
         Type::Generic(generic) => {
             if 0 generic.params.length == then
@@ -2331,25 +2340,13 @@ pub fn parse_type_str source:$str -> Type {
     if "" source.as_str == then
         Type::Unknown return
     fi
-    if source "mut$" str::starts_with then
-        source 4 source.length 4 - str::substring = target_text
-        target_text.as_str parse_type_str = target
-        if target.is_borrow then
+    if source parse_borrow_prefix std::Option::Some(access) is then
+        access.sigil.length = prefix_length
+        source prefix_length source.length prefix_length - str::substring = target_text
+        if target_text.is_empty target_text.as_str parse_borrow_prefix.is_some || then
             Type::Unknown return
         fi
-        std::List[Type]::new = parameters
-        target parameters.push
-        parameters EXCLUSIVE_BORROW_TYPE.to_str GenericType::with_params Type::Generic return
-    fi
-    if source "$" str::starts_with then
-        source 1 source.length 1 - str::substring = target_text
-        target_text.as_str parse_type_str = target
-        if target.is_borrow then
-            Type::Unknown return
-        fi
-        std::List[Type]::new = parameters
-        target parameters.push
-        parameters SHARED_BORROW_TYPE.to_str GenericType::with_params Type::Generic return
+        access target_text.as_str parse_type_str apply_borrow_type return
     fi
     if source parse_builtin std::Option::Some(builtin) is then
         builtin Type::Builtin return
@@ -2539,6 +2536,7 @@ pub fn collect_stack_effect_type_vars typ:$Type type_vars:mut$std::Set[std::Stri
         return
     fi
     typ match
+        Type::Borrow(_ target) => type_vars target.get collect_stack_effect_type_vars
         Type::Generic(generic) => {
             for generic_param in generic.params.iter do
                 type_vars generic_param collect_stack_effect_type_vars
@@ -2572,6 +2570,14 @@ pub fn stack_effect_type_matches expected:$Type actual:$Type -> bool {
         Type::Function(expected_fn) => {
             if actual_pattern Type::Function(actual_fn) is then
                 actual_fn expected_fn.stack_effect_matches return
+            fi
+        }
+        Type::Borrow(access target) => {
+            if access actual.borrow_target_for std::Option::Some(actual_target) is then
+                std::Set[std::String]::new = type_vars
+                type_vars target.get collect_stack_effect_type_vars
+                type_vars actual_target collect_stack_effect_type_vars
+                type_vars actual_target target.get stack_effect_type_param_matches return
             fi
         }
         Type::Generic(expected_generic) => {
@@ -3405,21 +3411,10 @@ impl SymbolStore {
 
     pub fn format_type_for_source self:$SymbolStore typ:$Type file:$str -> std::String {
         typ match
+            Type::Borrow(access target) => {
+                f"{access.sigil}{file target.get self.format_type_for_source}"
+            }
             Type::Generic(generic) => {
-                if generic.base.as_str SHARED_BORROW_TYPE == 1 generic.params.length == && then
-                    0 generic
-                        .params
-                        .get
-                        .unwrap = target
-                    f"${file target self.format_type_for_source}" return
-                fi
-                if generic.base.as_str EXCLUSIVE_BORROW_TYPE == 1 generic.params.length == && then
-                    0 generic
-                        .params
-                        .get
-                        .unwrap = target
-                    f"mut${file target self.format_type_for_source}" return
-                fi
                 file generic.base.as_str self.format_name_for_source = base
                 if 0 generic.params.length == then
                     base return
@@ -3867,13 +3862,8 @@ fn has_copy_enum_layout
 }
 
 fn has_copy_layout typ:$Type store:$SymbolStore visiting:mut$std::Set[std::String] -> bool {
-    if typ.is_shared_borrow then
-        true return
-    fi
-    if typ.is_exclusive_borrow then
-        false return
-    fi
     typ match
+        Type::Borrow(access _) => access BorrowAccess::Shared is
         Type::Builtin(builtin) => builtin BuiltinType::Cstr !=
         Type::Function(_) => false
         Type::TypeVar(_) => true
@@ -3903,11 +3893,8 @@ impl Type {
     # Symbolic arguments stand for Copy-constrained fields. Source checking must
     # validate those bounds before selecting this representation for a value.
     pub fn has_copy_layout self:$Type store:$SymbolStore -> bool {
-        if self.is_shared_borrow then
-            true return
-        fi
-        if self.is_exclusive_borrow then
-            false return
+        if self Type::Borrow(access _) is then
+            access BorrowAccess::Shared is return
         fi
         if self Type::Builtin(builtin) is then
             builtin BuiltinType::Cstr != return
@@ -4324,14 +4311,11 @@ pub fn type_layout
     store:$SymbolStore
     visiting:mut$std::Set[std::String]
 -> std::Option[TypeLayout] {
-    if typ.is_borrow then
-        WORD_SIZE WORD_SIZE TypeLayout std::Option::Some return
-    fi
     typ match
         Type::Builtin(builtin) => {
             builtin builtin_type_layout std::Option::Some
         }
-        Type::Function => {
+        Type::Borrow | Type::Function => {
             WORD_SIZE WORD_SIZE TypeLayout std::Option::Some
         }
         Type::Generic(generic) => {
@@ -4395,9 +4379,6 @@ impl Type {
     }
 
     pub fn value_representation self:$Type store:$SymbolStore -> std::Option[ValueRepresentation] {
-        if self.is_borrow then
-            ValueRepresentation::Raw std::Option::Some return
-        fi
         self match
             Type::Builtin(builtin) => {
                 if builtin.is_integer builtin.is_unsigned ! && then
@@ -4406,7 +4387,7 @@ impl Type {
                     ValueRepresentation::Raw std::Option::Some
                 fi
             }
-            Type::Function => {
+            Type::Borrow | Type::Function => {
                 ValueRepresentation::Raw std::Option::Some
             }
             Type::Generic(generic) => {
