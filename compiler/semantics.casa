@@ -610,7 +610,7 @@ fn resolve_loan_capability origins:$std::List[Origin] -> ValueCapability {
     ValueCapability::Shared
 }
 
-pub struct VariableUses {
+pub struct VariableUses derives std::Clone {
     pub counts:                   std::Map[std::String u64]
     pub observing_counts:         std::Map[std::String u64]
     pub cleanup_only_use_offsets: std::Set[i64]
@@ -662,9 +662,18 @@ impl source_body::SourceLeaf {
         self:$source_body::SourceLeaf
         uses:VariableUses
         cleanup_only:bool
+        store:$common::SymbolStore
     -> VariableUses {
+        if self.term source_body::SourceTerm::Call(source_body::CallSyntax::Reference name _) is then
+            if name.as_str store.get_function std::Option::Some(function) is then
+                for capture in function.captures.iter do
+                    true 1 self.origin capture.name.as_str uses.record
+                done
+            fi
+            uses return
+        fi
         if self.term source_body::SourceTerm::Binding(kind name _) is then
-            if kind source_body::BindingSyntax::Read == then
+            if kind source_body::BindingSyntax::Read == kind source_body::BindingSyntax::Capture == || then
                 if cleanup_only then
                     self
                         .origin
@@ -696,7 +705,11 @@ impl source_body::SourceLeaf {
 }
 
 # Source uses are measured before checking, while lexical spelling is intact.
-fn collect_source_variable_uses body:$source_body::SourceBody uses:VariableUses -> VariableUses {
+fn collect_source_variable_uses
+    body:$source_body::SourceBody
+    uses:VariableUses
+    store:$common::SymbolStore
+-> VariableUses {
     body.get_nodes = nodes
     for index in nodes.length 0 std::Range::new do
         index nodes.get.unwrap match
@@ -710,31 +723,31 @@ fn collect_source_variable_uses body:$source_body::SourceBody uses:VariableUses 
                         .unwrap
                         .is_drop = cleanup_only
                 fi
-                cleanup_only uses leaf.record_uses = uses
+                store cleanup_only uses leaf.record_uses = uses
             }
             source_body::SourceNode::Conditional(conditional) => {
                 for branch in conditional.branches.iter do
-                    uses branch.condition collect_source_variable_uses = uses
-                    uses branch.consequent collect_source_variable_uses = uses
+                    store uses branch.condition collect_source_variable_uses = uses
+                    store uses branch.consequent collect_source_variable_uses = uses
                 done
                 if conditional.alternative std::Option::Some(alternative) is then
-                    uses alternative.body collect_source_variable_uses = uses
+                    store uses alternative.body collect_source_variable_uses = uses
                 fi
             }
             source_body::SourceNode::Loop(loop) => {
-                uses loop.condition collect_source_variable_uses = uses
-                uses loop.body collect_source_variable_uses = uses
+                store uses loop.condition collect_source_variable_uses = uses
+                store uses loop.body collect_source_variable_uses = uses
             }
             source_body::SourceNode::Match(match_body) => {
                 for arm in match_body.arms.iter do
-                    uses arm.guard collect_source_variable_uses = uses
-                    uses arm.body collect_source_variable_uses = uses
+                    store uses arm.guard collect_source_variable_uses = uses
+                    store uses arm.body collect_source_variable_uses = uses
                 done
             }
-            source_body::SourceNode::Unsafe(region) => uses region.body collect_source_variable_uses = uses
-            source_body::SourceNode::FormatExpr(region) => uses region.body collect_source_variable_uses = uses
-            source_body::SourceNode::Array(compound) => uses compound.body collect_source_variable_uses = uses
-            source_body::SourceNode::Group(compound) => uses compound.body collect_source_variable_uses = uses
+            source_body::SourceNode::Unsafe(region) => store uses region.body collect_source_variable_uses = uses
+            source_body::SourceNode::FormatExpr(region) => store uses region.body collect_source_variable_uses = uses
+            source_body::SourceNode::Array(compound) => store uses compound.body collect_source_variable_uses = uses
+            source_body::SourceNode::Group(compound) => store uses compound.body collect_source_variable_uses = uses
         end
     done
     uses
@@ -1849,6 +1862,12 @@ struct IfContext {
     branches_have_facts:     bool
 }
 
+# A guard needs loop-entry loans, but not the loop's stack or control flow.
+struct LoopLoans derives std::Clone {
+    live_bindings: std::Set[std::String]
+    bindings:      std::Map[std::String BindingLoans]
+}
+
 struct WhileContext {
     live_bindings:           std::Set[std::String]
     after:                   TypedStack
@@ -2016,27 +2035,21 @@ enum ExpectationContext {
 # Per-body ownership proof state. Stack checking supplies live stack and scope
 # facts through methods and never accesses these collections directly.
 struct OwnershipChecker {
-    moved_owners:             std::List[std::String]
+    moved_owners:            std::List[std::String]
     # Latest move sites persist after reinitialization and flow restores.
     # Read them only while the owner is moved.
-    move_locations:           std::Map[std::String common::Location]
-    reported_move_conflicts:  std::List[std::String]
-    owner_events:             std::List[common::OwnerEvent]
-    next_owner_generation:    u64
-    moved_operations:         std::Set[i64]
-    binding_loans:            std::Map[std::String BindingLoans]
-    remaining_uses:           std::Map[std::String u64]
-    remaining_observing_uses: std::Map[std::String u64]
-    cleanup_only_use_offsets: std::Set[i64]
-    last_use_locations:       std::Map[std::String common::Location]
+    move_locations:          std::Map[std::String common::Location]
+    reported_move_conflicts: std::List[std::String]
+    owner_events:            std::List[common::OwnerEvent]
+    next_owner_generation:   u64
+    moved_operations:        std::Set[i64]
+    binding_loans:           std::Map[std::String BindingLoans]
+    uses:                    VariableUses
 }
 
 impl OwnershipChecker {
     fn new -> OwnershipChecker {
-        std::Map[std::String common::Location]::new # last_use_locations
-        std::Set[i64]::new # cleanup_only_use_offsets
-        std::Map[std::String u64]::new # remaining_observing_uses
-        std::Map[std::String u64]::new # remaining_uses
+        VariableUses::new # uses
         std::Map[std::String BindingLoans]::new # binding_loans
         std::Set[i64]::new # moved_operations
         0 # next_owner_generation
@@ -2091,20 +2104,28 @@ impl OwnershipChecker {
     }
 
     pub fn use_binding self:mut$OwnershipChecker name:$str op:$common::Op {
-        name self.remaining_uses decrement_binding_use
+        name self.uses.counts decrement_binding_use
         if
             op
                 .location
                 .span
-                .offset i64::try_from.unwrap self.cleanup_only_use_offsets.has
+                .offset i64::try_from.unwrap self
+                .uses
+                .cleanup_only_use_offsets
+                .has
         then
             return
         fi
-        name self.remaining_observing_uses decrement_binding_use
+        name self.uses.observing_counts decrement_binding_use
     }
 
     pub fn binding_is_live self:$OwnershipChecker name:$str -> bool {
-        if name self.remaining_observing_uses.get_str std::Option::Some(count) is then
+        if
+            name self
+                .uses
+                .observing_counts
+                .get_str std::Option::Some(count) is
+        then
             0 count != return
         fi
         false
@@ -2124,7 +2145,12 @@ impl OwnershipChecker {
                 fi
             fi
             if name.as_str self.binding_is_live then
-                if name.as_str self.last_use_locations.get_str std::Option::Some(location) is then
+                if
+                    name.as_str self
+                        .uses
+                        .last_locations
+                        .get_str std::Option::Some(location) is
+                then
                     location.clone std::Option::Some = later_use
                 fi
             fi
@@ -2386,18 +2412,14 @@ impl OwnershipChecker {
     # Loans held on a loop's back edge conflict with an access in the loop body.
     fn find_loop_loan_conflict
         self:$OwnershipChecker
-        while_context:$WhileContext
+        bindings:$std::Map[std::String BindingLoans]
+        live_bindings:$std::Set[std::String]
         scope:$block_scope::BlockScope
         place:$Place
         exclusive:bool
         ignored_bindings:$std::List[std::String]
     -> std::Option[LoanConflict] {
-        for
-            pair in while_context
-                .flow_before
-                .bindings
-                .iter
-        do
+        for pair in bindings.iter do
             if
                 place.binding.as_str pair.first.as_str ==
                 pair.first.as_str ignored_bindings common::string_list_contains ||
@@ -2406,7 +2428,7 @@ impl OwnershipChecker {
             then
                 continue
             fi
-            if pair.first while_context.live_bindings.has then
+            if pair.first live_bindings.has then
                 pair
                     .second
                     .origins
@@ -2665,15 +2687,13 @@ impl OwnershipChecker {
         visitor body.visit_operations_mut
     }
 
-    fn set_variable_uses self:mut$OwnershipChecker uses:$VariableUses {
-        uses.counts.clone = self.remaining_uses
-        uses.observing_counts.clone = self.remaining_observing_uses
-        uses.cleanup_only_use_offsets.clone = self.cleanup_only_use_offsets
-        uses.last_locations.clone = self.last_use_locations
-    }
-
     fn binding_has_remaining_uses self:$OwnershipChecker name:$std::String -> bool {
-        if name self.remaining_uses.get std::Option::Some(count) is then
+        if
+            name self
+                .uses
+                .counts
+                .get std::Option::Some(count) is
+        then
             0 count != return
         fi
         false
@@ -2759,8 +2779,9 @@ struct TypeChecker {
     unsafe_depth:               u64
     # Scope depth of the innermost f-string expression, or zero outside one.
     format_scope_depth:         u64
-    # Stacks that enclosing f-string expressions set aside, innermost last.
-    format_enclosing_stacks:    std::List[TypedStack]
+    enclosing_loops:            std::List[LoopLoans]
+    # Stacks set aside by guards and f-string expressions, innermost last.
+    enclosing_stacks:           std::List[TypedStack]
     literal_resolutions:        std::Map[i64 common::Type]
     contextual_parameters:      std::List[common::Parameter]
     callable_bindings:          std::Map[std::String std::Set[CallableTarget]]
@@ -3723,7 +3744,8 @@ impl TypeChecker {
         std::Map[std::String std::Set[CallableTarget]]::new # callable_bindings
         std::List[common::Parameter]::new # contextual_parameters
         std::Map[i64 common::Type]::new # literal_resolutions
-        std::List[TypedStack]::new # format_enclosing_stacks
+        std::List[TypedStack]::new # enclosing_stacks
+        std::List[LoopLoans]::new # enclosing_loops
         0 # format_scope_depth
         0 # unsafe_depth
         std::Map[std::String std::List[common::TraitBound]]::new # current_trait_bounds
@@ -4255,8 +4277,8 @@ impl TypeChecker {
                 conflict return
             fi
         done
-        # Borrows held below an f-string expression stay live while it runs.
-        for enclosing in self.format_enclosing_stacks.iter do
+        # Borrows on the outer stack stay live in a guard or f-string expression.
+        for enclosing in self.enclosing_stacks.iter do
             for value in enclosing.values.iter do
                 exclusive place value self.ownership.find_value_origin_conflict = conflict
                 if conflict.is_some then
@@ -4297,9 +4319,17 @@ impl TypeChecker {
                 std::Option::Some return
             fi
         done
+        for loop in self.enclosing_loops.iter do
+            ignored_bindings exclusive place self.scope loop.live_bindings loop.bindings
+            self.ownership.find_loop_loan_conflict = conflict
+            if conflict.is_some then
+                conflict return
+            fi
+        done
         for frame in self.branched_stacks.iter do
             if frame BranchFrame::BranchWhile(while_context) is then
-                ignored_bindings exclusive place self.scope while_context self.ownership.find_loop_loan_conflict = loop_conflict
+                ignored_bindings exclusive place self.scope while_context.live_bindings
+                while_context.flow_before.bindings self.ownership.find_loop_loan_conflict = loop_conflict
                 if loop_conflict.is_some then
                     loop_conflict return
                 fi
@@ -8662,7 +8692,12 @@ impl TypeChecker {
                 origins.is_none value needs_storage_origin ||
                 typ.is_borrow value.capability ValueCapability::Owned is ! || &&
             then
-                typ.is_exclusive_borrow value.capability ValueCapability::Exclusive is || = exclusive
+                # A shared annotation weakens an exclusive field projection.
+                if typ.is_borrow then
+                    typ.is_exclusive_borrow
+                else
+                    value.capability ValueCapability::Exclusive is
+                fi = exclusive
                 exclusive value.place origins self.ownership.add_storage_origins = origins
             fi
         fi
@@ -11624,6 +11659,11 @@ impl TypeChecker {
             capture_type common::apply_borrow_type capture common::Variable::set_typ
             1 += capture_index
         done
+        # Keep all captures live until the whole set is checked. A repeatable
+        # closure can write in one invocation and read in the next.
+        for capture in lambda.captures.iter do
+            op capture.name.as_str self.ownership.use_binding
+        done
         owned_captures = lambda.owned_captures
         ValueOrigins { live: closure_origins cleanup: closure_cleanup_origins }
     }
@@ -12672,12 +12712,30 @@ impl TypeChecker {
         guard_scope = guard_checker.scope
         guard_flow guard_checker.restore_ownership_flow
         self.ownership guard_checker.ownership.inherit_move_locations
-        # A guard can refer to parameter bindings, but has its own empty stack.
+        # A guard starts with an empty stack but consumes uses in the enclosing body.
+        self
+            .ownership
+            .uses
+            .clone = guard_checker.ownership.uses
+        for stack in self.enclosing_stacks.iter do
+            stack.snapshot guard_checker.enclosing_stacks.push
+        done
+        self.stack.snapshot guard_checker.enclosing_stacks.push
+        self.enclosing_loops.clone = guard_checker.enclosing_loops
+        for frame in self.branched_stacks.iter do
+            if frame BranchFrame::BranchWhile(loop) is then
+                LoopLoans {
+                    live_bindings: loop.live_bindings.clone
+                    bindings: loop
+                        .flow_before
+                        .bindings
+                        .clone
+                } guard_checker.enclosing_loops.push
+            fi
+        done
         self.contextual_parameters.clone = guard_checker.contextual_parameters
         guard_checker.parameters.length std::Option::Some = guard_checker.param_cap
 
-        VariableUses::new guard_body collect_source_variable_uses = variable_uses
-        variable_uses guard_checker.ownership.set_variable_uses
         body_builder::Builder::new = guard_ops
         std::List[common::Op]::new = pending
         function_opt guard_ops pending guard_body guard_checker.check_source_sequence
@@ -12700,12 +12758,14 @@ impl TypeChecker {
         guard_checker match
             TypeChecker {
                 returns: guard_returns
+                ownership: OwnershipChecker { uses: remaining_uses }
                 has_raw_storage: raw_storage
                 mutation_summaries: mutations
                 facts_available: available
                 ordered_facts: dependencies
             } => {
                 guard_returns = self.returns
+                remaining_uses = self.ownership.uses
                 raw_storage self.has_raw_storage || = self.has_raw_storage
                 mutations self.mutation_summaries TypeChecker::merge_mutation_summaries
                 available = self.facts_available
@@ -15455,7 +15515,7 @@ impl TypeChecker {
                     common::make_string_type self.stack_push_type
                     return
                 fi
-                self.stack.snapshot self.format_enclosing_stacks.push
+                self.stack.snapshot self.enclosing_stacks.push
                 TypedStack::new = self.stack
                 self.param_cap.clone = enclosing_param_cap
                 self.parameters.length std::Option::Some = self.param_cap
@@ -15498,7 +15558,7 @@ impl TypeChecker {
                     .pop
                     .unwrap = value
                 self
-                    .format_enclosing_stacks
+                    .enclosing_stacks
                     .pop
                     .unwrap = self.stack
                 value self
@@ -15906,8 +15966,7 @@ fn analyze_ops
             fi
         done
     fi
-    VariableUses::new source collect_source_variable_uses = variable_uses
-    variable_uses checker.ownership.set_variable_uses
+    checker.store VariableUses::new source collect_source_variable_uses = checker.ownership.uses
     checker.diagnostics.error_count = errors_before_ops
     std::List[common::Op]::new = pending
     function_opt ops pending source checker.check_source_sequence
