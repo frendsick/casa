@@ -5241,28 +5241,28 @@ impl TypeChecker {
         bindings:mut$std::Map[std::String common::Type]
         type_var:$str
         actual:$common::Type
-    {
+    -> bool {
         if type_var bindings.remove_str std::Option::Some(bound) is else
             actual.clone type_var.clone bindings.set_str
-            return
+            true return
         fi
         if bound.has_unresolved_type_var actual.has_unresolved_type_var ! && then
             actual.clone type_var.clone bindings.set_str
-            return
+            true return
         fi
         if
             bound.is_integer_literal actual.is_integer_type &&
             bound.is_float_literal actual.is_float_type && ||
         then
             actual.clone type_var.clone bindings.set_str
-            return
+            true return
         fi
         if
             actual.is_integer_literal bound.is_integer_type &&
             actual.is_float_literal bound.is_float_type && ||
         then
             bound type_var.clone bindings.set_str
-            return
+            true return
         fi
         actual.is_unknown_placeholder = actual_unknown
         bound.is_unknown_placeholder = bound_unknown
@@ -5272,7 +5272,7 @@ impl TypeChecker {
             actual_unknown ! &&
         then
             actual.clone type_var.clone bindings.set_str
-            return
+            true return
         fi
         if
             bound actual.eq !
@@ -5281,8 +5281,11 @@ impl TypeChecker {
             actual.has_unresolved_type_var ! &&
         then
             f"Type variable `{type_var}` bound to `{bound self.format_source_type}` but got `{actual self.format_source_type}`" self.raise_type_mismatch
+            bound type_var.clone bindings.set_str
+            false return
         fi
         bound type_var.clone bindings.set_str
+        true
     }
 }
 
@@ -5325,7 +5328,7 @@ impl TypeChecker {
                 if 0 value.literals.length != then
                     literal_bindings value.literals type_variable.as_str self.record_literal_binding
                 fi
-                actual type_variable.as_str bindings self.bind_type_var
+                actual type_variable.as_str bindings self.bind_type_var drop
                 true
             }
             std::Option::None => false
@@ -5416,17 +5419,34 @@ impl TypeChecker {
                     "Type mismatch".to_str self.raise_type_mismatch
                     true return
                 fi
+                false = binding_conflict
                 for bind_index in expected_params.length 0 std::Range::new do
-                    effect bindings bind_index actual_g
-                        .params
-                        .get
-                        .unwrap bind_index expected_params.get.unwrap self.bind_parameter_type_variable
+                    bind_index expected_params.get.unwrap = expected_param
                     bind_index actual_g
                         .params
                         .get
-                        .unwrap bind_index expected_params.get.unwrap self.validate_const_arguments
+                        .unwrap = actual_param
+                    actual_param expected_param self.validate_const_arguments
+                    if effect bindings actual_param expected_param self.bind_parameter_type_variable ! then
+                        true = binding_conflict
+                    fi
                 done
                 bindings expected.typ.substitute = final_expected
+                if binding_conflict then
+                    # Non-variable slots can still disagree with the inferred bindings.
+                    for pair in actual_g.params.iter expected_params.list_iter.zip do
+                        if pair.first common::Type::TypeVar is then
+                            continue
+                        fi
+                        bindings pair.first.substitute = resolved
+                        if self.store pair.second resolved rules::unify_type.is_none then
+                            value final_expected self.expect_value_type
+                            true return
+                        fi
+                    done
+                    value final_expected self.finish_expected_value_use drop
+                    true return
+                fi
                 value final_expected self.expect_value_type
                 true return
             }
@@ -5538,7 +5558,7 @@ impl TypeChecker {
         for expected_param in expected_params.iter do
             if expected_param.type_var_name std::Option::Some(unk_name) is then
                 if unk_name.as_str effect.type_vars.has_str then
-                    common::Type::Placeholder unk_name.as_str bindings self.bind_type_var
+                    common::Type::Placeholder unk_name.as_str bindings self.bind_type_var drop
                 fi
             fi
         done
@@ -5578,7 +5598,7 @@ impl TypeChecker {
         if actual.is_unknown_placeholder then
             for type_var2 in type_var_list.iter do
                 if type_var2.as_str expected.typ.type_contains_var then
-                    common::Type::Placeholder type_var2.as_str bindings self.bind_type_var
+                    common::Type::Placeholder type_var2.as_str bindings self.bind_type_var drop
                 fi
             done
             self.current_location "Cannot infer generic callback type. Add explicit callback parameter types."
@@ -5973,6 +5993,7 @@ impl TypeChecker {
         self:mut$TypeChecker
         effect:$common::StackEffect
         bindings:std::Map[std::String common::Type]
+        conflicts:mut$std::Set[ParameterIndex]
     -> std::Map[std::String common::Type] {
         self
             .stack
@@ -5993,8 +6014,7 @@ impl TypeChecker {
                 .get
                 .unwrap = parameter
             if has_no_literals then
-                self.current_location.clone = binding_location
-                binding_location bindings effect stack_index parameter self.bind_stack_parameter = bindings
+                conflicts bindings effect stack_index parameter self.bind_stack_parameter = bindings
             else
                 stack_index self
                     .stack
@@ -7169,6 +7189,7 @@ impl TypeChecker {
         operation:$StackOperation
         return_hint:std::Option[common::Type]
         function_opt:mut$std::Option[common::Function]
+        binding_conflicts:std::Set[ParameterIndex]
     {
         if operation StackOperation::Call(_ common::FunctionRole::ArrayGet) is then
             effect self.check_constant_array_index
@@ -7222,7 +7243,7 @@ impl TypeChecker {
                     hint return_type bindings bind_standalone_constant_parameters = bindings
                 done
             fi
-            bindings effect self.bind_concrete_stack_constraints = bindings
+            binding_conflicts bindings effect self.bind_concrete_stack_constraints = bindings
         fi
         for parameter in effect.parameters.iter do
             bindings parameter.typ.substitute = parameter_type
@@ -7349,6 +7370,13 @@ impl TypeChecker {
                 .get
                 .unwrap = parameter
             index parameter operation self.set_parameter_context
+
+            if index ParameterIndex binding_conflicts.has then
+                bindings parameter.typ.substitute = expected
+                self.stack_pop_value expected self.finish_expected_value_use drop
+                1 += index
+                continue
+            fi
 
             if bindings parameter self.bind_borrow_parameter then
                 1 += index
@@ -8512,7 +8540,7 @@ impl TypeChecker {
                 done
             fi
             0 effect self.record_scalar_arguments
-            function_opt std::Option[common::Type]::None StackOperation::Primitive effect
+            std::Set[ParameterIndex]::new function_opt std::Option[common::Type]::None StackOperation::Primitive effect
             self.apply_stack_effect
         fi
     }
@@ -9416,17 +9444,18 @@ impl TypeChecker {
             receiver call.method_name.as_str receiver_capability effect
             self.check_method_receiver_capability drop
             call.method_name.as_str receiver.make_method_key = method_key
+            std::Set[ParameterIndex]::new = binding_conflicts
             if
                 0 effect.type_vars.length !=
                 0 effect
                     .const_params
                     .length != ||
             then
-                op.type_hint.clone function_opt op.location effect self.resolve_generic_call_bindings
+                binding_conflicts op.type_hint.clone function_opt op.location effect self.resolve_generic_call_bindings
                 = op.call_bindings
             fi
             function_opt emitted_ops op 0 effect self.bind_borrowed_temporaries
-            function_opt std::Option[common::Type]::None method_key.as_str StackOperation::DeferredMethod
+            binding_conflicts function_opt std::Option[common::Type]::None method_key.as_str StackOperation::DeferredMethod
             effect self.apply_stack_effect
             # Associated methods can take an argument whose type differs from the dispatch receiver.
             effect trait_type call.receiver.clone call.method_name.clone common::DeferredTraitCall::new
@@ -10645,10 +10674,11 @@ pub fn ensure_function_clone_method
 impl TypeChecker {
     pub fn bind_concrete_type_variable
         self:mut$TypeChecker
+        index:ParameterIndex
         name:$str
         actual:$common::Type
         bindings:std::Map[std::String common::Type]
-        location:$common::Location
+        conflicts:mut$std::Set[ParameterIndex]
     -> std::Map[std::String common::Type] {
         if name bindings.remove_str std::Option::Some(existing) is else
             actual.clone name.clone bindings.set_str
@@ -10672,8 +10702,11 @@ impl TypeChecker {
             existing name.clone bindings.set_str
             bindings return
         fi
-        if existing actual.eq ! then
-            location f"Type variable `{name}` bound to `{existing self.format_source_type}` but got `{actual self.format_source_type}`" common::ErrorKind::TypeMismatch self.diagnostics.record_error_string
+        # Inference revisits each argument as lambdas and literals acquire types.
+        # Keep the first conflict even when later passes refine the binding.
+        if existing actual.eq ! index conflicts.has ! && then
+            f"Type variable `{name}` bound to `{existing self.format_source_type}` but got `{actual self.format_source_type}`" self.raise_type_mismatch
+            index conflicts.add
         fi
         existing name.clone bindings.set_str
         bindings
@@ -10685,7 +10718,7 @@ impl TypeChecker {
         stack_index:u64
         effect:$common::StackEffect
         bindings:std::Map[std::String common::Type]
-        location:$common::Location
+        conflicts:mut$std::Set[ParameterIndex]
     -> std::Map[std::String common::Type] {
         stack_index self
             .stack
@@ -10708,7 +10741,11 @@ impl TypeChecker {
                 if actual type_variable.as_str bindings keeps_existing_type_binding then
                     bindings return
                 fi
-                location bindings actual type_variable.as_str self.bind_concrete_type_variable return
+                self
+                    .stack
+                    .values
+                    .length 1 - stack_index - ParameterIndex = index
+                conflicts bindings actual type_variable.as_str index self.bind_concrete_type_variable return
             fi
         fi
         effect.type_vars actual pattern bindings bind_generic_params_standalone = bindings
@@ -10721,7 +10758,7 @@ impl TypeChecker {
         stack_index:u64
         effect:$common::StackEffect
         bindings:std::Map[std::String common::Type]
-        location:$common::Location
+        conflicts:mut$std::Set[ParameterIndex]
     -> std::Map[std::String common::Type] {
         if
             stack_index self
@@ -10752,7 +10789,7 @@ impl TypeChecker {
             .values
             .set
             .unwrap drop
-        location bindings effect stack_index parameter self.bind_stack_parameter
+        conflicts bindings effect stack_index parameter self.bind_stack_parameter
     }
 
     pub fn resolve_generic_call_bindings
@@ -10761,6 +10798,7 @@ impl TypeChecker {
         location:$common::Location
         function_opt:mut$std::Option[common::Function]
         return_hint:std::Option[common::Type]
+        conflicts:mut$std::Set[ParameterIndex]
     -> std::Map[std::String common::Type] {
         std::Map[std::String common::Type]::new = bindings
         self
@@ -10775,7 +10813,7 @@ impl TypeChecker {
                     .parameters
                     .get
                     .unwrap = parameter
-                location bindings effect stack_index parameter self.bind_stack_parameter = bindings
+                conflicts bindings effect stack_index parameter self.bind_stack_parameter = bindings
             fi
             1 += index
         done
@@ -10790,7 +10828,7 @@ impl TypeChecker {
                 bindings parameter.typ.substitute = contextual_type
                 contextual_type.clone std::Option::Some stack_index
                 self.materialize_pending_lambda_at
-                location bindings effect stack_index parameter self.bind_stack_parameter = bindings
+                conflicts bindings effect stack_index parameter self.bind_stack_parameter = bindings
             fi
             1 += index
         done
@@ -10801,7 +10839,7 @@ impl TypeChecker {
                     .parameters
                     .get
                     .unwrap = parameter
-                location bindings effect stack_index parameter self.finalize_stack_parameter_literals
+                conflicts bindings effect stack_index parameter self.finalize_stack_parameter_literals
                 = bindings
             fi
         done
@@ -11710,20 +11748,21 @@ impl TypeChecker {
             fn_name op self.require_unsafe
         fi
         self.get_top_value_capability = call_receiver_capability
+        std::Set[ParameterIndex]::new = binding_conflicts
         if
             0 effect.type_vars.length !=
             0 effect
                 .const_params
                 .length != ||
         then
-            op.type_hint.clone function_opt op.location effect self.resolve_generic_call_bindings
+            binding_conflicts op.type_hint.clone function_opt op.location effect self.resolve_generic_call_bindings
             = op.call_bindings
         fi
         op.call_bindings effect common::apply_type_subs_to_stack_effect = bound_effect
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
         CallStackLayout::ArgumentsOnly bound_effect fn_name self.add_stack_aware_call
         = return_summary
-        function_opt op.type_hint.clone role fn_name StackOperation::Call effect
+        binding_conflicts function_opt op.type_hint.clone role fn_name StackOperation::Call effect
         self.apply_stack_effect
         function_opt return_summary self.apply_call_return_summary
         return_summary.callables self.stack.set_return_callables
@@ -11839,7 +11878,7 @@ impl TypeChecker {
             function_opt function_value self.retain_callable_capture_writes
             function_opt effect self.retain_callable_argument_writes
         fi
-        function_opt std::Option[common::Type]::None StackOperation::Exec
+        std::Set[ParameterIndex]::new function_opt std::Option[common::Type]::None StackOperation::Exec
         effect self.apply_stack_effect
         if precise_callable then
             function_opt executable_summary self.apply_call_return_summary
@@ -11961,7 +12000,7 @@ impl TypeChecker {
             function_opt push_name effect op self.specialize_function_reference = effect
         fi
         effect rules::make_function_reference_stack_effect = reference_effect
-        function_opt std::Option[common::Type]::None StackOperation::FunctionReference
+        std::Set[ParameterIndex]::new function_opt std::Option[common::Type]::None StackOperation::FunctionReference
         reference_effect self.apply_stack_effect
         self
             .stack
@@ -13634,7 +13673,7 @@ impl TypeChecker {
                 method_name.as_str receiver.make_method_key = method_key
                 method_semantics.stack_effect.clone = effect
                 function_opt emitted_ops op 0 effect self.bind_borrowed_temporaries
-                function_opt std::Option[common::Type]::None method_key.as_str StackOperation::DeferredMethod
+                std::Set[ParameterIndex]::new function_opt std::Option[common::Type]::None method_key.as_str StackOperation::DeferredMethod
                 effect self.apply_stack_effect
                 effect trait_type.clone std::Option::Some receiver.clone method_name
                 common::DeferredTraitCall::new common::OpValue::TraitMethodCall op common::Op::set_value
@@ -13678,19 +13717,20 @@ impl TypeChecker {
         if is_unsafe then
             fn_name.as_str op self.require_unsafe
         fi
+        std::Set[ParameterIndex]::new = binding_conflicts
         if
             0 effect.type_vars.length != 0 effect
                 .const_params
                 .length != ||
         then
-            op.type_hint.clone function_opt op.location effect
+            binding_conflicts op.type_hint.clone function_opt op.location effect
             self.resolve_generic_call_bindings = op.call_bindings
         fi
         op.call_bindings effect common::apply_type_subs_to_stack_effect = bound_effect
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
         CallStackLayout::ArgumentsOnly bound_effect fn_name.as_str self.add_stack_aware_call
         = method_return_summary
-        function_opt op.type_hint.clone role fn_name.as_str StackOperation::Call effect
+        binding_conflicts function_opt op.type_hint.clone role fn_name.as_str StackOperation::Call effect
         self.apply_stack_effect
         function_opt method_return_summary self.apply_call_return_summary
         method_return_summary.callables self.stack.set_return_callables
@@ -17018,13 +17058,14 @@ impl TypeChecker {
         actual:$common::Type
         bindings:mut$std::Map[std::String common::Type]
         effect:$common::StackEffect
-    {
+    -> bool {
         if expected.type_var_name std::Option::Some(bind_name) is else
-            return
+            true return
         fi
         if bind_name.as_str effect.type_vars.has_str then
-            actual bind_name.as_str bindings self.bind_type_var
+            actual bind_name.as_str bindings self.bind_type_var return
         fi
+        true
     }
 }
 
