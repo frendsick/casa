@@ -132,6 +132,7 @@ pub struct ImportedModule derives std::Clone {
 }
 
 pub struct ModuleContext {
+    pub prefix:                std::String
     pub included_files:        std::Set[std::String]
     pub declared_names:        std::Set[std::String]
     pub nonconstant_names:     std::Set[std::String]
@@ -142,10 +143,10 @@ pub struct ModuleContext {
 }
 
 impl ModuleContext {
-    pub fn new -> ModuleContext {
+    pub fn new prefix:$str -> ModuleContext {
         std::Map[std::String u64]::new std::Map[std::String u64]::new std::Set[std::String]::new
         std::Map[std::String common::SourceBinding]::new std::Set[std::String]::new std::Set[std::String]::new
-        std::Set[std::String]::new ModuleContext
+        std::Set[std::String]::new prefix.to_str ModuleContext
     }
 }
 
@@ -286,11 +287,10 @@ impl FunctionSource {
         store:mut$common::SymbolStore
         diagnostics:mut$error::Diagnostics
         bodies:mut$SourceBodies
-        allow_root_local_capture:bool
     {
         self match
             FunctionSource { declaration: declaration operations: operations } => {
-                bodies diagnostics allow_root_local_capture declaration operations store resolve_identifiers
+                bodies diagnostics declaration operations store resolve_identifiers
                 operations source_body::consume_source_body SourceBodyWork::Completed declaration.name.clone bodies.work.set
                 declaration store.set_function
             }
@@ -380,7 +380,7 @@ impl Parser {
         import_cache:mut$std::Map[std::String ImportedModule]
     -> Parser {
         std::List[ModuleContext]::new = module_contexts
-        ModuleContext::new module_contexts.push
+        "" ModuleContext::new module_contexts.push
         ImportRecord::new
         std::Map[std::String std::String]::new
         module_contexts
@@ -998,12 +998,12 @@ pub fn get_op_operator token:$common::Token state:mut$ParseState -> common::Op {
 }
 
 pub fn require_global_scope
-    function_name:$str
+    scope:$common::Function
     what:str
     location:$common::Location
     parser:mut$Parser
 {
-    if common::GLOBAL_SCOPE_LABEL function_name != then
+    if scope.origin common::FunctionOrigin::Root is ! then
         location f"{what} should be defined in the global scope" common::ErrorKind::InvalidScope parser.state.record_error_string
     fi
 }
@@ -1771,7 +1771,7 @@ fn make_derived_borrow_method
     parameter_names:$std::List[std::String]
     return_type:$common::Type
     body_ops:std::List[common::Op]
-    function_name:$str
+    method_name:$str
 -> FunctionSource {
     std::List[common::Parameter]::new = parameters
     std::List[common::Variable]::new = variables
@@ -1788,7 +1788,9 @@ fn make_derived_borrow_method
     returns parameters common::StackEffect::new = effect
     aggregate.type_vars common::string_list_to_set = effect.type_vars
     trait_bounds effect common::StackEffect::set_trait_bounds
-    effect aggregate.location.clone ops function_name.to_str FunctionSource::with_stack_effect = function
+    method_name aggregate.receiver make_derived_function_name = function_name
+    effect aggregate.location.clone ops function_name FunctionSource::with_stack_effect = function
+    f"{aggregate.receiver.match_base}::{method_name}" common::FunctionOrigin::DerivedMethod = function.declaration.origin
     variables function.declaration common::Function::set_variables
     function
 }
@@ -2050,7 +2052,7 @@ fn make_derived_eq_function parser:mut$Parser aggregate:$DerivedAggregate -> Fun
     "self".to_str parameter_names.push
     "other".to_str parameter_names.push
     aggregate.required_type_vars aggregate.type_vars common::STD_EQ_TRAIT make_derived_trait_bounds = bounds
-    "eq" aggregate.receiver make_derived_function_name.as_str
+    "eq"
     ops
     common::make_bool_type
     parameter_names
@@ -2082,7 +2084,7 @@ fn make_derived_cmp_function parser:mut$Parser aggregate:$DerivedAggregate -> Fu
     "other".to_str parameter_names.push
     aggregate.required_type_vars aggregate.type_vars common::STD_ORD_TRAIT make_derived_trait_bounds = bounds
     common::STD_ORDERING_TYPE.to_str common::GenericType::new common::Type::Generic = ordering_type
-    "cmp" aggregate.receiver make_derived_function_name.as_str
+    "cmp"
     ops
     ordering_type
     parameter_names
@@ -2112,7 +2114,7 @@ fn make_derived_hash_function parser:mut$Parser aggregate:$DerivedAggregate -> F
     std::List[std::String]::new = parameter_names
     "self".to_str parameter_names.push
     aggregate.required_type_vars aggregate.type_vars common::STD_HASHABLE_TRAIT make_derived_trait_bounds = bounds
-    "hash" aggregate.receiver make_derived_function_name.as_str
+    "hash"
     ops
     common::make_i64_type
     parameter_names
@@ -2130,7 +2132,8 @@ fn make_derived_clone_function parser:mut$Parser aggregate:$DerivedAggregate -> 
     std::List[common::Type]::new common::STD_CLONE_TRAIT.to_str common::TraitBound
     aggregate.receiver.clone
     common::TraitImpl = trait_impl
-    "clone" aggregate.receiver make_derived_function_name.as_str trait_impl parser make_copy_clone_fallback
+    f"{aggregate.receiver.match_base}::clone" common::FunctionOrigin::DerivedMethod
+    "clone" aggregate.receiver make_derived_function_name.as_str trait_impl parser make_clone_function
 }
 
 pub fn set_derived_method
@@ -2489,6 +2492,7 @@ pub fn create_member_accessor
     effect_type_vars getter_stack_effect common::canonicalize_stack_effect_type_vars
     getter_stack_effect location.clone getter_ops getter_name.clone
     FunctionSource::with_stack_effect = getter
+    common::FunctionOrigin::Getter = getter.declaration.origin
 
     if
         getter_name.as_str parser
@@ -2518,6 +2522,7 @@ pub fn create_member_accessor
     effect_type_vars setter_stack_effect common::canonicalize_stack_effect_type_vars
     setter_stack_effect location.clone setter_ops setter_name.clone
     FunctionSource::with_stack_effect = setter
+    common::FunctionOrigin::Setter = setter.declaration.origin
 
     if
         setter_name.as_str parser
@@ -2764,9 +2769,6 @@ fn parse_default_method
 -> std::Option[std::String] {
     declaration.name.as_str resolver.resolve_name = trait_name
     f"{trait_name}::{method_token.value}" = default_name
-    std::List[common::Op]::new = operations
-    operations default_name.as_str body.terms resolver parser.lower_terms
-    type_vars operations common::canonicalize_operation_type_vars
     effect.clone = default_effect
     type_vars.clone = default_effect.type_vars
     std::List[common::Type]::new = arguments
@@ -2777,15 +2779,19 @@ fn parse_default_method
     arguments trait_name common::TraitBound bounds.push
     bounds common::TRAIT_SELF_TYPE.to_str default_effect.trait_bounds.set
     f"default:{default_name}" = recipe_name
-    default_effect operations recipe_name.clone make_default_method_function = recipe
-    method_token.location.clone = recipe.declaration.location
+    default_effect method_token.location.clone recipe_name.clone make_default_method_function = recipe
+    default_name common::FunctionOrigin::DefaultMethod = recipe.declaration.origin
+    std::List[common::Op]::new = operations
+    operations recipe.declaration body.terms resolver parser.lower_terms
+    type_vars operations common::canonicalize_operation_type_vars
+    operations recipe.operations.append
     recipe parser.put_generated_function
     recipe_name std::Option::Some
 }
 
 fn make_default_method_function
     name:std::String
-    operations:std::List[common::Op]
+    location:common::Location
     effect:common::StackEffect
 -> FunctionSource {
     std::List[common::Op]::new = function_operations
@@ -2798,8 +2804,7 @@ fn make_default_method_function
         common::empty_location parameter.name.clone common::OpValue::AssignVar common::Op::new
         function_operations.push
     done
-    operations function_operations.append
-    effect common::empty_location function_operations name FunctionSource::with_stack_effect = function
+    effect location function_operations name FunctionSource::with_stack_effect = function
     variables = function.declaration.variables
     function
 }
@@ -3897,10 +3902,11 @@ pub fn append_enum_copy_clone_body
     location.clone common::OpValue::MatchEnd common::Op::new ops.push
 }
 
-pub fn make_copy_clone_fallback
+fn make_clone_function
     parser:mut$Parser
-    trait_impl:mut$common::TraitImpl
+    trait_impl:$common::TraitImpl
     function_name:$str
+    origin:common::FunctionOrigin
 -> FunctionSource {
     std::List[common::Parameter]::new = parameters
     common::SHARED_BORROW_TYPE trait_impl.receiver.clone common::apply_borrow_type = receiver
@@ -3936,6 +3942,7 @@ pub fn make_copy_clone_fallback
     fi
 
     effect trait_impl.location.clone ops function_name.to_str FunctionSource::with_stack_effect = function
+    origin = function.declaration.origin
     variables function.declaration common::Function::set_variables
     function
 }
@@ -3993,7 +4000,8 @@ pub fn synthesize_copy_clone_fallbacks parser:mut$Parser {
         trait_impl.receiver implementation_receiver_name = receiver_name
         f"{receiver_name}::{common::STD_COPY_TRAIT}::clone" = function_name
         if function_name.as_str parser.store.has_function ! then
-            function_name.as_str trait_impl parser make_copy_clone_fallback = function
+            f"{receiver_name}::clone" common::FunctionOrigin::CopyClone
+            function_name.as_str trait_impl parser make_clone_function = function
             function parser.put_generated_function
         fi
         function_name.clone "clone".to_str trait_impl.methods.set
@@ -4527,11 +4535,11 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         terms:$std::List[grammar::TermSyntax]
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         for term in terms.iter do
-            ops function_name term resolver self.lower_term
+            ops scope term resolver self.lower_term
         done
     }
 
@@ -4539,21 +4547,21 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         term:$grammar::TermSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         term match
-            grammar::TermSyntax::Token(position) => ops function_name position copy resolver
+            grammar::TermSyntax::Token(position) => ops scope position copy resolver
                 .tokens
                 .get
                 .unwrap self.lower_token
-            grammar::TermSyntax::Name(name) => ops function_name name resolver self.lower_name
+            grammar::TermSyntax::Name(name) => ops scope name resolver self.lower_name
             # Outside a struct literal, a field label is an ordinary name.
             grammar::TermSyntax::Field(field) => {
                 std::Option[grammar::IsSyntax]::None std::Option[grammar::BlockSyntax]::None std::Option[u64]::None
                 std::Option[grammar::TypeArgumentsSyntax]::None field.label copy grammar::NameSyntax = label
-                ops function_name label resolver self.lower_name
-                ops function_name field.value resolver self.lower_terms
+                ops scope label resolver self.lower_name
+                ops scope field.value resolver self.lower_terms
             }
             grammar::TermSyntax::TypeOperation(position operand) => ops operand position copy resolver self.lower_type_operation
             grammar::TermSyntax::Assignment(assignment) => ops assignment resolver self.lower_assignment
@@ -4566,9 +4574,9 @@ impl Parser {
                     method.location method.value.clone common::OpValue::MethodCall common::Op::new ops.push
                 done
             }
-            grammar::TermSyntax::Array(array) => function_name array resolver self.lower_array ops.push
-            grammar::TermSyntax::Block(block) => function_name false block.open block resolver self.lower_closure ops.push
-            grammar::TermSyntax::Move(position block) => function_name true position copy block resolver self.lower_closure ops.push
+            grammar::TermSyntax::Array(array) => scope array resolver self.lower_array ops.push
+            grammar::TermSyntax::Block(block) => scope false block.open block resolver self.lower_closure ops.push
+            grammar::TermSyntax::Move(position block) => scope true position copy block resolver self.lower_closure ops.push
             grammar::TermSyntax::Unsafe(position block) => {
                 position copy resolver
                     .tokens
@@ -4577,26 +4585,26 @@ impl Parser {
                     .location
                     .clone = location
                 location common::OpValue::UnsafeStart common::Op::new ops.push
-                ops function_name block.terms resolver self.lower_terms
+                ops scope block.terms resolver self.lower_terms
                 location common::OpValue::UnsafeEnd common::Op::new ops.push
             }
             grammar::TermSyntax::Control(control) => {
                 for segment in control.segments.iter do
-                    ops function_name segment.keyword resolver
+                    ops scope segment.keyword resolver
                         .tokens
                         .get
                         .unwrap self.lower_keyword
-                    ops function_name segment.terms resolver self.lower_terms
+                    ops scope segment.terms resolver self.lower_terms
                 done
-                ops function_name control.close resolver
+                ops scope control.close resolver
                     .tokens
                     .get
                     .unwrap self.lower_keyword
             }
-            grammar::TermSyntax::For(for_loop) => ops function_name for_loop resolver self.lower_for
-            grammar::TermSyntax::Match(construct) => ops function_name construct resolver self.lower_match
-            grammar::TermSyntax::Fstring(fstring) => ops function_name fstring resolver self.lower_fstring
-            grammar::TermSyntax::Declaration(declaration) => ops function_name declaration resolver self.lower_declaration
+            grammar::TermSyntax::For(for_loop) => ops scope for_loop resolver self.lower_for
+            grammar::TermSyntax::Match(construct) => ops scope construct resolver self.lower_match
+            grammar::TermSyntax::Fstring(fstring) => ops scope fstring resolver self.lower_fstring
+            grammar::TermSyntax::Declaration(declaration) => ops scope declaration resolver self.lower_declaration
             grammar::TermSyntax::Import => {}
         end
     }
@@ -4604,7 +4612,7 @@ impl Parser {
     fn lower_token
         self:mut$Parser
         token:$common::Token
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         if token self.is_rejected_reference then
@@ -4621,7 +4629,7 @@ impl Parser {
                     self.state token get_op_operator ops.push
                 fi
             }
-            common::TokenKind::Keyword => ops function_name token self.lower_keyword
+            common::TokenKind::Keyword => ops scope token self.lower_keyword
             # Separators carry no operation.
             _ => {}
         end
@@ -4631,12 +4639,12 @@ impl Parser {
     fn lower_keyword
         self:mut$Parser
         token:$common::Token
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         token.value.as_str common::keyword_from_str.unwrap = keyword
         if common::KeywordKind::Pub keyword == then
-            self token.location "Public declarations" function_name require_global_scope
+            self token.location "Public declarations" scope require_global_scope
             token.location "`pub` must prefix a function, type, trait, or constant declaration" common::ErrorKind::Syntax self.state.record_error
             return
         fi
@@ -4682,7 +4690,7 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         name:$grammar::NameSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         name resolver self.record_qualified_receiver
@@ -4696,13 +4704,13 @@ impl Parser {
             if name.arguments std::Option::Some(arguments) is then
                 ops arguments name resolver self.lower_associated_name
             else
-                if ops function_name name resolver self.lower_unparameterized_name then
+                if ops scope name resolver self.lower_unparameterized_name then
                     return
                 fi
             fi
         fi
         if name.brace std::Option::Some(brace) is then
-            function_name false brace.open brace resolver self.lower_closure ops.push
+            scope false brace.open brace resolver self.lower_closure ops.push
         fi
         # Without an enum variant, the payload is a removed cast and `is` has no subject.
         if name.check std::Option::Some(check) is then
@@ -4844,7 +4852,7 @@ impl Parser {
         resolver:mut$NameResolver
         name_token:u64
         brace:$grammar::BlockSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         name_token resolver
@@ -4875,7 +4883,7 @@ impl Parser {
                 label.value.clone seen.add
                 label.value.clone field_order.push
                 ops.length = ops_before
-                ops function_name field.value resolver self.lower_terms
+                ops scope field.value resolver self.lower_terms
                 if ops_before ops.length == then
                     field.label resolver
                         .tokens
@@ -4907,13 +4915,13 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         array:$grammar::ArraySyntax
-        function_name:$str
+        scope:$common::Function
     -> common::Op {
         std::List[common::Op]::new = items
         for item in array.items.iter do
             item match
-                grammar::TermSyntax::Array(nested) => function_name nested resolver self.lower_array items.push
-                grammar::TermSyntax::Block(block) => function_name false block.open block resolver self.lower_closure items.push
+                grammar::TermSyntax::Array(nested) => scope nested resolver self.lower_array items.push
+                grammar::TermSyntax::Block(block) => scope false block.open block resolver self.lower_closure items.push
                 grammar::TermSyntax::Token(position) => self.state position copy resolver
                     .tokens
                     .get
@@ -4921,7 +4929,7 @@ impl Parser {
                 grammar::TermSyntax::Name(name) => {
                     if name.brace std::Option::Some(brace) is then
                         std::List[common::Op]::new = literal
-                        literal function_name brace name.token resolver self.lower_struct_literal
+                        literal scope brace name.token resolver self.lower_struct_literal
                         name.token resolver
                             .tokens
                             .get
@@ -4945,14 +4953,13 @@ impl Parser {
             .location items common::OpValue::PushArray common::Op::new
     }
 
-    # A closure body becomes a function named after its enclosing function and origin offset.
     fn lower_closure
         self:mut$Parser
         resolver:mut$NameResolver
         block:$grammar::BlockSyntax
         origin:u64
         by_move:bool
-        function_name:$str
+        scope:$common::Function
     -> common::Op {
         origin resolver
             .tokens
@@ -4960,10 +4967,16 @@ impl Parser {
             .unwrap
             .location
             .clone = location
-        f"lambda__{function_name}_o{location.span.offset}" = lambda_name
-        std::List[common::Op]::new = lambda_ops
-        lambda_ops lambda_name.as_str block.terms resolver self.lower_terms
-        location.clone lambda_ops lambda_name.clone FunctionSource::new = lambda_function
+        # Equal offsets in different modules must stay distinct. The space reserves
+        # this key for closures even when a source name starts with lambda__.
+        f"lambda__{scope.name} {self.current_module.prefix}o{location.span.offset}" = lambda_name
+        location.clone std::List[common::Op]::new lambda_name.clone FunctionSource::new = lambda_function
+        if scope.can_capture_root_locals then
+            common::FunctionOrigin::RootLambda
+        else
+            common::FunctionOrigin::Lambda
+        fi = lambda_function.declaration.origin
+        lambda_function.operations lambda_function.declaration block.terms resolver self.lower_terms
         block.close resolver
             .tokens
             .get
@@ -4993,7 +5006,7 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         for_loop:$grammar::ForSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         for_loop.keyword resolver
@@ -5011,7 +5024,7 @@ impl Parser {
         for_loc.file.as_str std::str_hash = for_file_hash
         f"$for_iter_{for_file_hash}_{for_offset}" = hidden_iter_name
         f"$for_value_{for_file_hash}_{for_offset}" = hidden_value_name
-        ops function_name for_loop.iterable resolver self.lower_terms
+        ops scope for_loop.iterable resolver self.lower_terms
         for_loop.body.keyword resolver
             .tokens
             .get
@@ -5032,7 +5045,7 @@ impl Parser {
         for_loc.clone some_arm common::OpValue::MatchArm common::Op::new ops.push
         loop_var_token.location.clone hidden_value_name common::OpValue::PushVar common::Op::new ops.push
         loop_var_token.location.clone loop_var_token.value.clone common::OpValue::AssignYield common::Op::new ops.push
-        ops function_name for_loop.body.terms resolver self.lower_terms
+        ops scope for_loop.body.terms resolver self.lower_terms
         for_loop.close resolver
             .tokens
             .get
@@ -5129,7 +5142,7 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         construct:$grammar::MatchSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         construct.keyword resolver
@@ -5158,7 +5171,7 @@ impl Parser {
                 alternatives common::PatternValue::Alternatives
             fi = pattern
             std::List[common::Op]::new = guard_ops
-            guard_ops function_name arm.guard resolver self.lower_terms
+            guard_ops scope arm.guard resolver self.lower_terms
             guard_ops.is_empty ! = guarded
             guard_ops pattern common::MatchArm::new = match_arm
             if guarded then
@@ -5171,7 +5184,7 @@ impl Parser {
                     .offset std::Option::Some = match_arm.guard_end
             fi
             arm_location match_arm common::OpValue::MatchArm common::Op::new ops.push
-            ops function_name arm.body resolver self.lower_terms
+            ops scope arm.body resolver self.lower_terms
         done
         construct.close resolver
             .tokens
@@ -5187,7 +5200,7 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         fstring:$grammar::FstringSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         fstring.start resolver
@@ -5215,7 +5228,7 @@ impl Parser {
                         .location
                         .clone = open_location
                     open_location common::OpValue::FstringExprStart common::Op::new ops.push
-                    ops function_name terms resolver self.lower_terms
+                    ops scope terms resolver self.lower_terms
                     open_location common::OpValue::FstringToStr common::Op::new ops.push
                     close copy resolver
                         .tokens
@@ -5291,16 +5304,16 @@ impl Parser {
             fi
         done
 
-        std::List[common::Op]::new = body_ops
-        if function.body std::Option::Some(body) is then
-            body_ops name_token.value.as_str body.terms resolver self.lower_terms
-        fi
-        function_type_vars body_ops common::canonicalize_operation_type_vars
-        effect.const_params body_ops rewrite_operation_constant_parameters
-        body_ops ops.append
-
         effect name_token.location.clone ops name_token.value.clone FunctionSource::with_stack_effect = source
         if function.body std::Option::Some(body) is then
+            std::List[common::Op]::new = body_ops
+            body_ops source.declaration body.terms resolver self.lower_terms
+            function_type_vars body_ops common::canonicalize_operation_type_vars
+            source
+                .declaration
+                .stack_effect
+                .const_params body_ops rewrite_operation_constant_parameters
+            body_ops source.operations.append
             body.close resolver
                 .tokens
                 .get
@@ -5480,7 +5493,7 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         declaration:$grammar::DeclarationTermSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         declaration.keyword resolver
@@ -5505,7 +5518,7 @@ impl Parser {
                 .get
                 .unwrap
                 .clone = public
-            self public.location "Public declarations" function_name require_global_scope
+            self public.location "Public declarations" scope require_global_scope
             resolver declaration public_declaration_name = public_name
             if public_name.is_none then
                 public.location "`pub` must prefix a function, type, trait, or constant declaration" common::ErrorKind::Syntax self.state.record_error
@@ -5513,14 +5526,14 @@ impl Parser {
         fi
         if ops declaration resolver self.reject_declaration ! then
             declaration.item match
-                grammar::DeclarationItem::Function(function) => ops function_name function keyword keyword_token resolver self.lower_function_declaration
+                grammar::DeclarationItem::Function(function) => ops scope function keyword keyword_token resolver self.lower_function_declaration
                 grammar::DeclarationItem::Implementation(implementation) => {
-                    self keyword_token.location "Implementation blocks" function_name require_global_scope
+                    self keyword_token.location "Implementation blocks" scope require_global_scope
                     keyword_token implementation resolver self.lower_implementation
                 }
                 grammar::DeclarationItem::Header(_) => {
                     if constructed ! then
-                        function_name keyword keyword_token self.reject_misplaced_header
+                        scope keyword keyword_token self.reject_misplaced_header
                     fi
                 }
             end
@@ -5543,20 +5556,20 @@ impl Parser {
         keyword_token:$common::Token
         keyword:common::KeywordKind
         function:$grammar::FunctionSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     {
         if common::KeywordKind::Const keyword == then
-            self keyword_token.location "Constants" function_name require_global_scope
+            self keyword_token.location "Constants" scope require_global_scope
             function resolver self.build_function drop
             keyword_token.location "`const fn` was removed; use `fn` for runtime calls and a bounded `const` block for constant values" common::ErrorKind::Syntax self.state.record_error
             return
         fi
         if common::KeywordKind::Extern keyword == then
-            self keyword_token.location "Extern declarations" function_name require_global_scope
+            self keyword_token.location "Extern declarations" scope require_global_scope
             function resolver self.build_extern_function
         else
-            self keyword_token.location "Functions" function_name require_global_scope
+            self keyword_token.location "Functions" scope require_global_scope
             function resolver self.build_function = source
             source
                 .declaration
@@ -5593,16 +5606,16 @@ impl Parser {
         self:mut$Parser
         keyword_token:$common::Token
         keyword:common::KeywordKind
-        function_name:$str
+        scope:$common::Function
     {
         keyword match
             common::KeywordKind::Const => {
-                self keyword_token.location "Constants" function_name require_global_scope
+                self keyword_token.location "Constants" scope require_global_scope
                 keyword_token.location "Constant declaration was not elaborated" common::ErrorKind::Syntax self.state.record_error
                 return
             }
             common::KeywordKind::Extern => {
-                self keyword_token.location "Extern declarations" function_name require_global_scope
+                self keyword_token.location "Extern declarations" scope require_global_scope
                 keyword_token.location "Struct declarations must be constructed from module syntax" common::ErrorKind::InvalidScope self.state.record_error
             }
             common::KeywordKind::EnumKw => {
@@ -5634,10 +5647,11 @@ impl Parser {
             .names
             .clone = resolver.names
         self.source_prefixes resolver.copy_module_prefixes
+        common::Function::root = root
         for term in root_body.iter do
             self.state.reset_store_mutation
             ops.length = ops_before
-            ops common::GLOBAL_SCOPE_LABEL term resolver self.lower_term
+            ops root term resolver self.lower_term
             if self.state.take_recovery_request then
                 while ops_before ops.length < do
                     ops.pop.unwrap drop
@@ -5711,15 +5725,15 @@ impl Parser {
             if function_name.as_str skip_functions.has_str then
                 continue
             fi
-            if function_name.as_str "lambda__" str::starts_with then
-                continue
-            fi
             function_name.as_str self
                 .store
                 .get_function
-                .unwrap
-                .clone self.bodies.begin match
-                std::Option::Some(active) => false self.bodies self.state.diagnostics self.store active.resolve
+                .unwrap = function
+            if function.is_lambda then
+                continue
+            fi
+            function.clone self.bodies.begin match
+                std::Option::Some(active) => self.bodies self.state.diagnostics self.store active.resolve
                 std::Option::None => {}
             end
         done
@@ -5754,23 +5768,24 @@ fn inherit_source_lambda_effect
     bodies:$SourceBodies
     effect:$common::StackEffect
 {
-    if name "lambda__" str::starts_with ! then
+    if name store.get_function_mut std::Option::Some(lambda) is else
         return
     fi
-    if name store.get_function_mut std::Option::Some(lambda) is then
-        for variable in effect.type_vars.iter do
-            variable.clone lambda
-                .stack_effect
-                .type_vars
-                .add
-        done
-        for bound in effect.trait_bounds.iter do
-            bound.second.clone bound.first.clone lambda
-                .stack_effect
-                .trait_bounds
-                .set
-        done
+    if lambda.is_lambda ! then
+        return
     fi
+    for variable in effect.type_vars.iter do
+        variable.clone lambda
+            .stack_effect
+            .type_vars
+            .add
+    done
+    for bound in effect.trait_bounds.iter do
+        bound.second.clone bound.first.clone lambda
+            .stack_effect
+            .trait_bounds
+            .set
+    done
     if name bodies.get_completed std::Option::Some(body) is then
         {
             = closure: $str
@@ -5916,11 +5931,10 @@ fn add_capture variable:$common::Variable lambda_function:mut$common::Function {
 }
 
 pub fn gather_captures
-    store:mut$common::SymbolStore
+    store:$common::SymbolStore
     lambda_function:mut$common::Function
-    function:mut$common::Function
+    function:$common::Function
     operations:$std::List[common::Op]
-    allow_root_local_capture:bool
 {
     for op in operations.iter do
         if op get_capture_candidate std::Option::Some(name) is else
@@ -5942,7 +5956,7 @@ pub fn gather_captures
                 .get
                 .unwrap add_capture
         elif
-            name.as_str store.variables.get_str std::Option::Some(root_variable) is allow_root_local_capture &&
+            name.as_str store.variables.get_str std::Option::Some(root_variable) is function.can_capture_root_locals &&
         then
             lambda_function root_variable add_capture
         fi
@@ -5980,10 +5994,9 @@ fn reject_root_local_capture
     function:$common::Function
     store:$common::SymbolStore
     location:$common::Location
-    allow_root_local_capture:bool
     errors:mut$std::List[error::CasaError]
 -> bool {
-    if allow_root_local_capture then
+    if function.can_capture_root_locals then
         false return
     fi
     if
@@ -6003,20 +6016,50 @@ fn reject_root_local_capture
     true
 }
 
+fn resolve_closure
+    store:mut$common::SymbolStore
+    name:$str
+    function:mut$common::Function
+    diagnostics:mut$error::Diagnostics
+    bodies:mut$SourceBodies
+{
+    name store.get_function.unwrap = declaration
+    if declaration.is_lambda ! then
+        return
+    fi
+    if declaration.clone bodies.begin std::Option::Some(active) is else
+        return
+    fi
+    active.operations function active.declaration store gather_captures
+    bodies diagnostics store active.resolve
+
+    # A nested closure must obtain every root local from its immediate parent.
+    # Resolve children first so this also forwards captures through deeper nesting.
+    if function.origin common::FunctionOrigin::RootLambda is then
+        name store.get_function.unwrap = child
+        for capture in child.captures.iter do
+            if capture.name.as_str function.variables common::variable_list_contains ! then
+                function capture add_capture
+            fi
+        done
+    fi
+}
+
 pub fn resolve_array_identifiers
     store:mut$common::SymbolStore
     items:mut$std::List[common::Op]
     function:mut$common::Function
-    allow_root_local_capture:bool
     errors:mut$std::List[error::CasaError]
     diagnostics:mut$error::Diagnostics
     bodies:mut$SourceBodies
 {
     for entry in items.iter_mut do
-        if entry.value common::OpValue::PushArray(inner_items) is then
-            bodies diagnostics errors allow_root_local_capture function inner_items store resolve_array_identifiers
+        if entry.value common::OpValue::FnPush(name) is then
+            bodies diagnostics function name.as_str store resolve_closure
+        elif entry.value common::OpValue::PushArray(inner_items) is then
+            bodies diagnostics errors function inner_items store resolve_array_identifiers
         elif entry.value common::OpValue::ExprGroup(group_inner) is then
-            bodies diagnostics allow_root_local_capture function group_inner store resolve_identifiers
+            bodies diagnostics function group_inner store resolve_identifiers
         elif entry.value common::OpValue::Identifier(name_reference) is then
             entry
                 .location
@@ -6025,7 +6068,7 @@ pub fn resolve_array_identifiers
             if
                 name_reference.as_str function.variables common::variable_list_contains
                 name_reference.as_str function.captures common::variable_list_contains ||
-                name_reference.as_str store.variables.has_str allow_root_local_capture && ||
+                name_reference.as_str store.variables.has_str function.can_capture_root_locals && ||
                 name_reference.as_str common::source_reference_head.as_str function
                     .stack_effect
                     .type_vars
@@ -6038,7 +6081,7 @@ pub fn resolve_array_identifiers
             elif resolved_name.as_str function.captures common::variable_list_contains then
                 resolved_name.clone common::OpValue::PushCapture entry common::Op::set_value
             elif
-                errors allow_root_local_capture entry.location store function resolved_name.as_str
+                errors entry.location store function resolved_name.as_str
                 reject_root_local_capture
             then
             elif
@@ -6138,7 +6181,7 @@ impl Parser {
             .store
             .traits
             .keys common::string_list_to_set = existing_traits
-        ModuleContext::new self.module_contexts.push
+        module_prefix ModuleContext::new self.module_contexts.push
         import_path.to_str self.import_stack.push
         module_prefix tokens self.prepare_module = root_body
         root_body tokens self.lower_root = imported_ops
@@ -6242,8 +6285,8 @@ pub fn resolve_identifiers_global
     if parser.state.has_usable_output ! then
         std::List[common::Op]::new return
     fi
-    common::empty_location common::GLOBAL_SCOPE_LABEL.to_str common::Function::new = dummy
-    parser.bodies parser.state.diagnostics true dummy expanded_ops parser.store resolve_identifiers
+    common::Function::root = root
+    parser.bodies parser.state.diagnostics root expanded_ops parser.store resolve_identifiers
     expanded_ops
 }
 
@@ -6252,7 +6295,6 @@ fn resolve_assignment
     function:mut$common::Function
     operation:mut$common::Op
     errors:mut$std::List[error::CasaError]
-    allow_root_local_capture:bool
 {
     operation.str_value = name
     name.as_str "." str::split.unwrap = parts
@@ -6273,7 +6315,7 @@ fn resolve_assignment
         parts.length 1 > ||
     then
         if
-            errors allow_root_local_capture operation.location store function root.as_str
+            errors operation.location store function root.as_str
             reject_root_local_capture
         then
             common::OpValue::Rejected = operation.value
@@ -6281,7 +6323,7 @@ fn resolve_assignment
         return
     fi
     name.as_str common::Variable::new = variable
-    if common::GLOBAL_SCOPE_LABEL function.name.as_str == then
+    if function.origin common::FunctionOrigin::Root is then
         if name.as_str store.variables.has_str ! then
             variable name.clone store.variables.set
         fi
@@ -6297,7 +6339,6 @@ pub fn resolve_identifiers
     store:mut$common::SymbolStore
     ops:mut$std::List[common::Op]
     function:mut$common::Function
-    allow_root_local_capture:bool
     diagnostics:mut$error::Diagnostics
     bodies:mut$SourceBodies
 {
@@ -6313,32 +6354,22 @@ pub fn resolve_identifiers
             current_op.value common::OpValue::AssignInc is ||
             current_op.value common::OpValue::AssignDec is ||
         then
-            allow_root_local_capture resolve_errors current_op function store resolve_assignment
+            resolve_errors current_op function store resolve_assignment
             continue
         fi
 
-        if current_op.value common::OpValue::FnPush(fn_name_ref) is then
-            fn_name_ref.clone = fn_name
-            fn_name.as_str store
-                .get_function
-                .unwrap
-                .clone bodies.begin match
-                std::Option::Some(active) => {
-                    allow_root_local_capture active.operations function active.declaration store gather_captures
-                    allow_root_local_capture bodies diagnostics store active.resolve
-                }
-                std::Option::None => {}
-            end
+        if current_op.value common::OpValue::FnPush(name) is then
+            bodies diagnostics function name.as_str store resolve_closure
             continue
         fi
 
         if current_op.value common::OpValue::PushArray(items_inner) is then
-            bodies diagnostics resolve_errors allow_root_local_capture function items_inner store resolve_array_identifiers
+            bodies diagnostics resolve_errors function items_inner store resolve_array_identifiers
             continue
         fi
 
         if current_op.value common::OpValue::ExprGroup(group_inner) is then
-            bodies diagnostics allow_root_local_capture function group_inner store resolve_identifiers
+            bodies diagnostics function group_inner store resolve_identifiers
             continue
         fi
 
@@ -6350,7 +6381,7 @@ pub fn resolve_identifiers
             if
                 ident_ref.as_str function.variables common::variable_list_contains
                 ident_ref.as_str function.captures common::variable_list_contains ||
-                ident_ref.as_str store.variables.has_str allow_root_local_capture && ||
+                ident_ref.as_str store.variables.has_str function.can_capture_root_locals && ||
                 ident_ref.as_str common::source_reference_head.as_str function
                     .stack_effect
                     .type_vars
@@ -6405,12 +6436,12 @@ pub fn resolve_identifiers
                 common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
                 continue
             fi
-            resolve_errors allow_root_local_capture ident.as_str current_op function store resolve_plain_identifier
+            resolve_errors ident.as_str current_op function store resolve_plain_identifier
             continue
         fi
 
         if current_op.value common::OpValue::MatchArm is then
-            bodies diagnostics resolve_errors allow_root_local_capture current_op function store resolve_match_op
+            bodies diagnostics resolve_errors current_op function store resolve_match_op
             continue
         fi
 
@@ -6513,7 +6544,7 @@ pub fn register_struct_pattern_binding
     binding_name:$str
 {
     binding_name common::Variable::new = match_struct_variant
-    if common::GLOBAL_SCOPE_LABEL function.name.as_str == then
+    if function.origin common::FunctionOrigin::Root is then
         match_struct_variant binding_name.clone store.variables.set_str
     else
         if binding_name function.variables common::variable_list_contains ! then
@@ -6584,7 +6615,6 @@ pub fn resolve_match_op
     store:mut$common::SymbolStore
     function:mut$common::Function
     op:mut$common::Op
-    allow_root_local_capture:bool
     errors:mut$std::List[error::CasaError]
     diagnostics:mut$error::Diagnostics
     bodies:mut$SourceBodies
@@ -6595,7 +6625,7 @@ pub fn resolve_match_op
     if op.value common::OpValue::MatchArm(arm) is then
         if arm.guard_ops.length 0 != then
             arm.clone = resolved_arm
-            bodies diagnostics allow_root_local_capture function resolved_arm.guard_ops store resolve_identifiers
+            bodies diagnostics function resolved_arm.guard_ops store resolve_identifiers
             resolved_arm common::OpValue::MatchArm op common::Op::set_value
         fi
     fi
@@ -6917,7 +6947,6 @@ pub fn resolve_plain_identifier
     function:mut$common::Function
     op:mut$common::Op
     ident:$str
-    allow_root_local_capture:bool
     resolve_errors:mut$std::List[error::CasaError]
 {
     ident "::" str::split.unwrap = identifier_parts
@@ -6946,7 +6975,7 @@ pub fn resolve_plain_identifier
     fi
 
     if
-        resolve_errors allow_root_local_capture op.location store function ident
+        resolve_errors op.location store function ident
         reject_root_local_capture
     then
         return
@@ -7767,7 +7796,7 @@ impl Parser {
         self:mut$Parser
         resolver:mut$NameResolver
         name:$grammar::NameSyntax
-        function_name:$str
+        scope:$common::Function
         ops:mut$std::List[common::Op]
     -> bool {
         name.token resolver
@@ -7782,7 +7811,7 @@ impl Parser {
                     .structs
                     .has_str
             then
-                ops function_name brace name.token resolver self.lower_struct_literal
+                ops scope brace name.token resolver self.lower_struct_literal
                 true return
             fi
         fi
