@@ -44,10 +44,15 @@ enum CallOriginMode derives std::Copy {
     ContainedExclusive
 }
 
+enum CallResultUse derives std::Copy {
+    Value
+    FieldReceiver
+}
+
 # Execution removes the callable before applying its effect. The operation
 # still determines how to check the arguments and propagate stored borrows.
 enum StackOperation {
-    Call($str common::FunctionRole)
+    Call($str common::FunctionRole CallResultUse)
     DeferredMethod($str)
     Exec
     FunctionReference
@@ -57,7 +62,7 @@ enum StackOperation {
 impl StackOperation {
     fn diagnostic_name self:$StackOperation -> std::Option[std::String] {
         self match
-            StackOperation::Call(name _) => name.to_str std::Option::Some
+            StackOperation::Call(name _ _) => name.to_str std::Option::Some
             StackOperation::DeferredMethod(name) => name.to_str std::Option::Some
             StackOperation::Exec => "exec".to_str std::Option::Some
             StackOperation::FunctionReference | StackOperation::Primitive => std::Option[std::String]::None
@@ -66,7 +71,7 @@ impl StackOperation {
 
     fn needs_mutable_origins self:$StackOperation checks:$SemanticChecks -> bool {
         self match
-            StackOperation::Call(name _) => {
+            StackOperation::Call(name _ _) => {
                 if name checks.functions.get_str std::Option::Some(FunctionWork::Reserved(_)) is then
                     false return
                 fi
@@ -213,6 +218,20 @@ struct TypedValue derives std::Clone {
     callables:           std::Set[CallableTarget]
     # Pattern bindings that matched whenever this boolean is true.
     matched_bindings:    std::List[std::String]
+}
+
+enum LoanAccess derives std::Copy {
+    Shared
+    Exclusive
+    ReplaceField
+}
+
+fn borrow_access exclusive:bool -> LoanAccess {
+    if exclusive then
+        LoanAccess::Exclusive
+    else
+        LoanAccess::Shared
+    fi
 }
 
 struct LoanConflict derives std::Clone {
@@ -1282,6 +1301,8 @@ fn project_getter_origins
                 projected.clone projected_aliases.push
                 # A call result can share a source with a direct read on a
                 # different branch. Its storage remains opaque (ADR-0108).
+                # Mixed joins keep whole inputs even for distinct sources.
+                # Track opacity per source if disjoint writes need that precision.
                 if
                     receiver_aliases.direct_read ! origin
                         .place
@@ -1973,17 +1994,26 @@ struct WhileContext {
     entry_id:                i64
 }
 
-# One argument of a call that the borrow conflict check compares with another.
-struct CallBorrowOperand {
-    typ:       $common::Type
-    value:     $TypedValue
-    parameter: $common::Parameter
+# Constructor inputs leave the stack as their field types are resolved.
+# Keep the ones that carry loans until we can check the whole constructor.
+struct AggregateInput {
+    typ:   common::Type
+    value: TypedValue
 }
 
-impl CallBorrowOperand {
-    # A value passed by ownership carries its stored loans, but the call
-    # does not borrow the binding that supplied the value.
-    fn get_borrow_places self:$CallBorrowOperand -> std::List[Place] {
+impl AggregateInput {
+    fn as_operand self:$AggregateInput -> BorrowOperand { self.value self.typ BorrowOperand }
+}
+
+struct BorrowOperand {
+    typ:   $common::Type
+    value: $TypedValue
+}
+
+impl BorrowOperand {
+    # A value passed by ownership carries its stored loans without borrowing
+    # the binding that supplied the value.
+    fn get_borrow_places self:$BorrowOperand -> std::List[Place] {
         if self.typ.is_borrow then
             self.value.get_borrow_places
         else
@@ -1992,10 +2022,27 @@ impl CallBorrowOperand {
     }
 }
 
-struct CallBorrowConflict {
+struct BorrowConflict {
     first:          Place
     second:         Place
     both_exclusive: bool
+}
+
+impl BorrowConflict {
+    fn format self:$BorrowConflict scope:$block_scope::BlockScope context:str -> std::String {
+        scope self.first.format = first
+        if self.first self.second.eq then
+            if self.both_exclusive then
+                f"Cannot borrow `{first}` exclusively more than once in one {context}"
+            else
+                f"Cannot borrow `{first}` exclusively while it is also borrowed in the same {context}"
+            fi
+        elif self.both_exclusive then
+            f"Cannot borrow overlapping places `{first}` and `{scope self.second.format}` exclusively in one {context}"
+        else
+            f"Cannot borrow overlapping places `{first}` and `{scope self.second.format}` while one is exclusive"
+        fi
+    }
 }
 
 struct MatchContext {
@@ -2306,9 +2353,10 @@ impl OwnershipChecker {
         self:$OwnershipChecker
         value:$TypedValue
         place:$Place
-        exclusive:bool
+        access:LoanAccess
         ignored_bindings:$std::List[std::String]
     -> std::Option[LoanConflict] {
+        access LoanAccess::Shared is ! = exclusive
         if value.binding std::Option::Some(binding_name) is then
             if
                 place.fields.is_empty place.binding.as_str binding_name.as_str == &&
@@ -2321,7 +2369,15 @@ impl OwnershipChecker {
             std::Option[LoanConflict]::None return
         fi
         if value.place std::Option::Some(value_place) is then
-            if place value_place.eq value.type_value.is_borrow exclusive ! || && then
+            # A pending exclusive receiver can lend a field for a write.
+            # Replacing the borrowed field itself would invalidate the read.
+            if place value_place.eq then
+                if exclusive ! value.type_value.is_borrow access LoanAccess::ReplaceField is ! && || then
+                    std::Option[LoanConflict]::None return
+                fi
+            elif
+                access LoanAccess::ReplaceField is value.type_value.is_exclusive_borrow && place value_place.contains &&
+            then
                 std::Option[LoanConflict]::None return
             fi
         fi
@@ -2371,20 +2427,17 @@ impl OwnershipChecker {
     # Check each argument's direct access against the other's loans, including
     # loans stored in owned values. Do not compare the loan sets to each other.
     # Two results can share a source and still be disjoint (ADR-0107).
-    fn find_call_borrow_conflict
+    fn find_borrow_conflict
         self:$OwnershipChecker
-        first:$CallBorrowOperand
-        second:$CallBorrowOperand
-    -> std::Option[CallBorrowConflict] {
-        if first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow || ! then
-            std::Option::None return
-        fi
+        first:$BorrowOperand
+        second:$BorrowOperand
+    -> std::Option[BorrowConflict] {
         first.get_borrow_places = first_places
         second.get_borrow_places = second_places
         for place in first_places.iter do
             for other in second_places.iter do
                 if other place.overlaps then
-                    CallBorrowConflict {
+                    BorrowConflict {
                         first: place.clone
                         second: other.clone
                         both_exclusive: first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow &&
@@ -2397,7 +2450,7 @@ impl OwnershipChecker {
                     .origins
                     .live self.find_conflicting_origin std::Option::Some(origin) is
             then
-                CallBorrowConflict {
+                BorrowConflict {
                     first: place.clone
                     second: origin.place.clone
                     both_exclusive: first.typ.is_exclusive_borrow origin.exclusive &&
@@ -2411,7 +2464,7 @@ impl OwnershipChecker {
                     .origins
                     .live self.find_conflicting_origin std::Option::Some(origin) is
             then
-                CallBorrowConflict {
+                BorrowConflict {
                     first: origin.place.clone
                     second: place.clone
                     both_exclusive: origin.exclusive second.typ.is_exclusive_borrow &&
@@ -4393,10 +4446,11 @@ impl TypeChecker {
         self:$TypeChecker
         place:$Place
         stack_depth:u64
-        exclusive:bool
+        access:LoanAccess
         ignored_bindings:$std::List[std::String]
         ignored_index:std::Option[u64]
     -> std::Option[LoanConflict] {
+        access LoanAccess::Shared is ! = exclusive
         for index in stack_depth 0 std::Range::new do
             if ignored_index std::Option::Some(skip) is then
                 if index skip == then
@@ -4408,7 +4462,7 @@ impl TypeChecker {
                 .values
                 .get
                 .unwrap = value
-            ignored_bindings exclusive place value self.ownership.find_value_loan_conflict = conflict
+            ignored_bindings access place value self.ownership.find_value_loan_conflict = conflict
             if conflict.is_some then
                 conflict return
             fi
@@ -4481,7 +4535,7 @@ impl TypeChecker {
         exclusive:bool
     -> std::Option[LoanConflict] {
         std::List[std::String]::new = ignored_bindings
-        std::Option[u64]::None ignored_bindings exclusive stack_depth place self.find_conflicting_loan_except
+        std::Option[u64]::None ignored_bindings exclusive borrow_access stack_depth place self.find_conflicting_loan_except
     }
 
     pub fn type_is_duplicable
@@ -4666,7 +4720,7 @@ impl TypeChecker {
                 event.name.as_str self.ownership.has_reported_move_conflict ! &&
             then
                 if
-                    std::Option[u64]::None ending_names true self
+                    std::Option[u64]::None ending_names LoanAccess::Exclusive self
                         .stack
                         .values
                         .length event.name.as_str Place::new
@@ -5977,47 +6031,21 @@ impl TypeChecker {
 
     fn call_borrow_conflict_message
         self:$TypeChecker
-        first:$CallBorrowOperand
-        second:$CallBorrowOperand
+        conflict:$BorrowConflict
+        first:$common::Parameter
+        second:$common::Parameter
         operation:$StackOperation
-    -> std::Option[std::String] {
-        if
-            second first self.ownership.find_call_borrow_conflict
-            std::Option::Some(CallBorrowConflict {
-                first: first_name
-                second: second_name
-                both_exclusive: both_exclusive
-            }) is
-        else
-            std::Option::None return
-        fi
-        if first_name second_name.eq both_exclusive && then
-            f"Cannot borrow `{self.scope first_name.format}` exclusively more than once in one call"
-        elif first_name second_name.eq then
-            f"Cannot borrow `{self.scope first_name.format}` exclusively while it is also borrowed in the same call"
-        elif both_exclusive then
-            f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` exclusively in one call"
-        else
-            f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` while one is exclusive"
-        fi = message
-        if
-            "" first
-                .parameter
-                .name
-                .as_str !=
-            "" second
-                .parameter
-                .name
-                .as_str != &&
-        then
+    -> std::String {
+        "call" self.scope conflict.format = message
+        if "" first.name.as_str != "" second.name.as_str != && then
             if operation.diagnostic_name std::Option::Some(name) is then
                 name.as_str self.format_source_name = source_operation
-                f"{message} for parameters `{first.parameter.name}` and `{second.parameter.name}` of `{source_operation}`"
+                f"{message} for parameters `{first.name}` and `{second.name}` of `{source_operation}`"
             else
-                f"{message} for parameters `{first.parameter.name}` and `{second.parameter.name}`"
+                f"{message} for parameters `{first.name}` and `{second.name}`"
             fi = message
         fi
-        message std::Option::Some
+        message
     }
 
     fn report_call_borrow_conflicts
@@ -6048,11 +6076,7 @@ impl TypeChecker {
                     .values
                     .get
                     .unwrap = first_value
-                CallBorrowOperand {
-                    typ: first_type
-                    value: first_value
-                    parameter: first_parameter
-                } = first
+                first_value first_type BorrowOperand = first
                 first_index 1 + = second_index
                 while second_index effect.parameters.length < second_index depth < && do
                     second_index effect
@@ -6066,16 +6090,16 @@ impl TypeChecker {
                         .values
                         .get
                         .unwrap = second_value
-                    if second_type.has_unresolved_type_var self.store second_type get_borrow_shape 0 != || ! then
+                    if
+                        first_type.is_exclusive_borrow second_type.is_exclusive_borrow || !
+                        second_type.has_unresolved_type_var self.store second_type get_borrow_shape 0 != || ! ||
+                    then
                         1 += second_index
                         continue
                     fi
-                    CallBorrowOperand {
-                        typ: second_type
-                        value: second_value
-                        parameter: second_parameter
-                    } = second
-                    if operation second first self.call_borrow_conflict_message std::Option::Some(message) is then
+                    second_value second_type BorrowOperand = second
+                    if second first self.ownership.find_borrow_conflict std::Option::Some(conflict) is then
+                        operation second_parameter first_parameter conflict self.call_borrow_conflict_message = message
                         self.current_location message common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
                         first_index ParameterIndex reported.add
                         second_index ParameterIndex reported.add
@@ -6093,6 +6117,7 @@ impl TypeChecker {
         effect:$common::StackEffect
         bindings:mut$std::Map[std::String common::Type]
         reported:$std::Set[ParameterIndex]
+        operation:$StackOperation
     {
         self
             .stack
@@ -6116,9 +6141,13 @@ impl TypeChecker {
                     .stack
                     .values
                     .get
-                    .unwrap
-                    .get_borrow_places = argument_places
-                before_arguments argument_places parameter_type self.report_argument_loan_conflict
+                    .unwrap = argument
+                argument.get_borrow_places = argument_places
+                parameter_type.is_exclusive_borrow borrow_access = access
+                if index 0 == parameter_type.is_exclusive_borrow && then
+                    argument_places argument.type_value operation self.project_setter_target = access
+                fi
+                before_arguments argument_places access self.report_place_loan_conflict
             fi
             1 += index
         done
@@ -6201,10 +6230,34 @@ impl TypeChecker {
         bindings
     }
 
-    pub fn find_struct_getter_field
+    # Only the written field conflicts with existing loans. Keep the receiver
+    # intact for stored origins and for rejecting self-references (ADR-0115).
+    fn project_setter_target
+        self:$TypeChecker
+        operation:$StackOperation
+        receiver:$common::Type
+        places:mut$std::List[Place]
+    -> LoanAccess {
+        if operation StackOperation::Call(name _ _) is else
+            LoanAccess::Exclusive return
+        fi
+        if
+            common::MemberAccessKind::Write receiver name self.find_struct_accessor_field
+            std::Option::Some(field) is
+        else
+            LoanAccess::Exclusive return
+        fi
+        for place in places.iter_mut do
+            field.clone place.fields.push
+        done
+        LoanAccess::ReplaceField
+    }
+
+    fn find_struct_accessor_field
         self:$TypeChecker
         function_name:$str
         receiver:$common::Type
+        kind:common::MemberAccessKind
     -> std::Option[std::String] {
         function_name self
             .store
@@ -6213,7 +6266,7 @@ impl TypeChecker {
             std::Option::Some(found) => found
             std::Option::None => std::Option[std::String]::None return
         end = accessor
-        if accessor.kind common::MemberAccessKind::Read != then
+        if accessor.kind kind != then
             std::Option[std::String]::None return
         fi
         receiver.dereference.match_base = struct_name
@@ -6308,7 +6361,10 @@ impl TypeChecker {
             .parameters
             .get
             .unwrap = parameter
-        if parameter.typ function_name self.find_struct_getter_field std::Option::Some(field) is else
+        if
+            common::MemberAccessKind::Read parameter.typ function_name
+            self.find_struct_accessor_field std::Option::Some(field) is
+        else
             return
         fi
         self
@@ -6349,6 +6405,7 @@ impl TypeChecker {
     pub fn finish_struct_getter
         self:mut$TypeChecker
         field:$std::Option[std::String]
+        result_use:CallResultUse
         projected_place:$std::Option[Place]
         receiver_aliases:$ReceiverAliases
         receiver_capability:$ValueCapability
@@ -6377,7 +6434,13 @@ impl TypeChecker {
             .unwrap
             .type_value
             .clone = value_type
-        function_opt value_type self.type_is_duplicable = duplicable
+        # Assignment continues through the field's storage even for a Copy
+        # struct. Reading a stored borrow still uses its declared capability.
+        if result_use CallResultUse::FieldReceiver is value_type.is_borrow ! && then
+            false
+        else
+            function_opt value_type self.type_is_duplicable
+        fi = duplicable
         if duplicable self.store value_type.has_borrow ! && then
             return
         fi
@@ -7361,15 +7424,16 @@ impl TypeChecker {
         function_opt:mut$std::Option[common::Function]
         binding_conflicts:std::Set[ParameterIndex]
     {
-        if operation StackOperation::Call(_ common::FunctionRole::ArrayGet) is then
+        if operation StackOperation::Call(_ common::FunctionRole::ArrayGet _) is then
             effect self.check_constant_array_index
         fi
         std::Option[std::String]::None = field
+        CallResultUse::Value = getter_use
         std::Option[Place]::None = projected_place
         false std::List[Place]::new ReceiverAliases = receiver_aliases
         ValueCapability::Shared = receiver_capability
         if
-            operation StackOperation::Call(name _) is
+            operation StackOperation::Call(name _ result_use) is
             0 self
                 .stack
                 .values
@@ -7384,8 +7448,10 @@ impl TypeChecker {
                 .values
                 .get
                 .unwrap = receiver_value
-            receiver_value.type_value name self.find_struct_getter_field = field
+            common::MemberAccessKind::Read receiver_value.type_value name
+            self.find_struct_accessor_field = field
             if field.clone std::Option::Some(field_name) is then
+                result_use copy = getter_use
                 receiver_value.capability = receiver_capability
                 receiver_value.direct_read receiver_value.borrow_aliases.clone ReceiverAliases = receiver_aliases
                 if receiver_value.place std::Option::Some(place) is then
@@ -7470,7 +7536,11 @@ impl TypeChecker {
             shared_mode bindings effect self.collect_call_origins = shared_origins
             exclusive_mode bindings effect self.collect_call_origins = exclusive_origins
             operation bindings effect self.report_call_borrow_conflicts = reported
-            reported bindings effect self.check_live_borrow_conflicts
+            # An intermediate getter in an assignment only projects storage.
+            # Its consumer checks the full path, including any overlapping parent.
+            if getter_use CallResultUse::Value is then
+                operation reported bindings effect self.check_live_borrow_conflicts
+            fi
         elif returns_borrow then
             CallOriginMode::Shared bindings effect self.collect_call_origins = shared_origins
             CallOriginMode::Exclusive bindings effect self.collect_call_origins
@@ -7535,8 +7605,8 @@ impl TypeChecker {
                     return_type self.stack_push_type
                 fi
             done
-            function_opt shared_origins receiver_capability receiver_aliases projected_place field
-            self.finish_struct_getter
+            function_opt shared_origins receiver_capability receiver_aliases projected_place
+            getter_use field self.finish_struct_getter
             return
         fi
 
@@ -7617,8 +7687,8 @@ impl TypeChecker {
                 cleanup_mode origins value.apply_return_origins
             fi
         done
-        function_opt shared_origins receiver_capability receiver_aliases projected_place field
-        self.finish_struct_getter
+        function_opt shared_origins receiver_capability receiver_aliases projected_place
+        getter_use field self.finish_struct_getter
     }
 }
 
@@ -9183,7 +9253,7 @@ impl TypeChecker {
             fi
             for place in pending.get_borrow_places.iter do
                 if place.binding.as_str target == then
-                    index std::Option::Some ignored true depth place self.find_conflicting_loan_except = conflict
+                    index std::Option::Some ignored LoanAccess::Exclusive depth place self.find_conflicting_loan_except = conflict
                     if conflict.is_some then
                         conflict return
                     fi
@@ -12003,7 +12073,8 @@ impl TypeChecker {
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
         CallStackLayout::ArgumentsOnly bound_effect fn_name self.add_stack_aware_call
         = return_summary
-        binding_conflicts function_opt op.type_hint.clone role fn_name StackOperation::Call effect
+        CallResultUse::Value role fn_name StackOperation::Call = operation
+        binding_conflicts function_opt op.type_hint.clone operation effect
         self.apply_stack_effect
         function_opt return_summary self.apply_call_return_summary
         return_summary.callables self.stack.set_return_callables
@@ -12610,10 +12681,11 @@ impl TypeChecker {
                         type_variables hint common::aggregate_type_bindings = bindings
                     fi
                 fi
-                ValueOrigins::new = origins
+                std::List[AggregateInput]::new = inputs
                 for expected in inner_types.iter do
-                    origins bindings expected self.expect_aggregate_value
+                    inputs bindings expected self.expect_aggregate_value
                 done
+                inputs self.collect_aggregate_origins = origins
                 if 0 type_variables.length != then
                     bindings type_variables enum_name.as_str common::build_resolved_type
                 else
@@ -13415,7 +13487,7 @@ impl TypeChecker {
         self:mut$TypeChecker
         expected:$common::Type
         bindings:mut$std::Map[std::String common::Type]
-        origins:mut$ValueOrigins
+        inputs:mut$std::List[AggregateInput]
     {
         self.stack_pop_value = value
         bindings expected.substitute = current_expected
@@ -13432,15 +13504,73 @@ impl TypeChecker {
             self.current_location "Generic callback field hides a borrowed result in a type parameter"
             common::ErrorKind::TypeMismatch self.diagnostics.record_error
         fi
-        if resolved_expected.is_borrow then
-            self
-                .stack
-                .values
-                .length value.get_borrow_places resolved_expected self.report_argument_loan_conflict
-        fi
-        resolved_expected value origins.live.clone self.ownership.merge_destination_origins = origins.live
-        value.origins.cleanup origins.cleanup.clone merge_origins = origins.cleanup
         value resolved_expected self.expect_value_type
+        if
+            resolved_expected.is_borrow value
+                .origins
+                .live
+                .is_some || value
+                .origins
+                .cleanup
+                .is_some ||
+        then
+            value resolved_expected AggregateInput inputs.push
+        fi
+    }
+
+    fn check_aggregate_borrows self:mut$TypeChecker inputs:$std::List[AggregateInput] {
+        for index in inputs.length 0 std::Range::new do
+            index inputs
+                .get
+                .unwrap
+                .as_operand = current
+            for previous_index in index 0 std::Range::new do
+                previous_index inputs
+                    .get
+                    .unwrap
+                    .as_operand = previous
+                # A nested shared borrow may still name an exclusive source.
+                # Check the access exposed by each field before comparing loans.
+                if
+                    self.store previous.typ get_borrow_shape SHARED_BORROW_SHAPE ==
+                    self.store current.typ get_borrow_shape SHARED_BORROW_SHAPE == &&
+                then
+                    continue
+                fi
+                if current previous self.ownership.find_borrow_conflict std::Option::Some(conflict) is then
+                    self.current_location "constructor" self.scope conflict.format
+                    common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
+                    return
+                fi
+            done
+        done
+
+        # The remaining stack excludes all fields, including those weakened
+        # from exclusive to shared by the constructor.
+        for input in inputs.iter do
+            if input.typ.is_borrow then
+                self
+                    .stack
+                    .values
+                    .length input.value.get_borrow_places input.typ self.report_argument_loan_conflict
+            fi
+        done
+    }
+
+    fn collect_aggregate_origins
+        self:mut$TypeChecker
+        inputs:$std::List[AggregateInput]
+    -> ValueOrigins {
+        inputs self.check_aggregate_borrows
+        ValueOrigins::new = origins
+        for input in inputs.iter do
+            input.typ input.value origins.live.clone self.ownership.merge_destination_origins = origins.live
+            input
+                .value
+                .origins
+                .cleanup origins.cleanup.clone merge_origins = origins.cleanup
+        done
+        origins
     }
 
     pub fn check_struct_new self:mut$TypeChecker op:mut$common::Op {
@@ -13451,10 +13581,11 @@ impl TypeChecker {
                     casa_struct.type_vars hint common::aggregate_type_bindings = bindings
                 fi
             fi
-            ValueOrigins::new = origins
+            std::List[AggregateInput]::new = inputs
             for member in casa_struct.members.iter do
-                origins bindings member.typ self.expect_aggregate_value
+                inputs bindings member.typ self.expect_aggregate_value
             done
+            inputs self.collect_aggregate_origins = origins
             if 0 casa_struct.type_vars.length != then
                 bindings casa_struct.type_vars casa_struct
                     .identity
@@ -13526,13 +13657,14 @@ impl TypeChecker {
                         type_variables hint common::aggregate_type_bindings = bindings
                     fi
                 fi
-                ValueOrigins::new = origins
+                std::List[AggregateInput]::new = inputs
                 # Pop field values in reverse order
                 field_types.length = index
                 while 0 index != do
                     1 -= index
-                    origins bindings index field_types.get.unwrap self.expect_aggregate_value
+                    inputs bindings index field_types.get.unwrap self.expect_aggregate_value
                 done
+                inputs self.collect_aggregate_origins = origins
                 if 0 type_variables.length != then
                     bindings type_variables name.as_str common::build_resolved_type
                 else
@@ -13875,6 +14007,16 @@ impl TypeChecker {
         emitted_ops:mut$std::List[common::Op]
         function_opt:mut$std::Option[common::Function]
     {
+        CallResultUse::Value function_opt emitted_ops op self.check_method_call_with_use
+    }
+
+    fn check_method_call_with_use
+        self:mut$TypeChecker
+        op:mut$common::Op
+        emitted_ops:mut$std::List[common::Op]
+        function_opt:mut$std::Option[common::Function]
+        result_use:CallResultUse
+    {
         op.value.clone = method_value
         method_value.clone match
             common::OpValue::MethodCall(name) => name
@@ -13991,7 +14133,8 @@ impl TypeChecker {
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
         CallStackLayout::ArgumentsOnly bound_effect fn_name.as_str self.add_stack_aware_call
         = method_return_summary
-        binding_conflicts function_opt op.type_hint.clone role fn_name.as_str StackOperation::Call effect
+        result_use role fn_name.as_str StackOperation::Call = operation
+        binding_conflicts function_opt op.type_hint.clone operation effect
         self.apply_stack_effect
         function_opt method_return_summary self.apply_call_return_summary
         method_return_summary.callables self.stack.set_return_callables
@@ -15319,7 +15462,18 @@ impl TypeChecker {
             common::OpValue::IsCheck(_) => function_opt emitted_ops current_op self.check_is
             common::OpValue::StructNew(_) => current_op self.check_struct_new
             common::OpValue::StructLiteral(_) => current_op self.check_struct_literal
-            common::OpValue::MethodCall(_) => function_opt emitted_ops current_op self.check_method_call
+            common::OpValue::MethodCall(_) => {
+                # Each source operation drains its own pending operations.
+                # Only field assignment lowers to consecutive method calls.
+                CallResultUse::Value = result_use
+                if pending_ops.is_empty ! then
+                    pending_ops.length 1 - pending_ops.get.unwrap = next
+                    if next.value common::OpValue::MethodCall(_) is then
+                        CallResultUse::FieldReceiver = result_use
+                    fi
+                fi
+                result_use function_opt emitted_ops current_op self.check_method_call_with_use
+            }
             common::OpValue::QualifiedMethodCall(_) => function_opt emitted_ops current_op self.check_method_call
             common::OpValue::TraitMethodCall(_) => function_opt emitted_ops current_op self.check_trait_method_call
             common::OpValue::FstringToStr => function_opt emitted_ops current_op self.check_fstring_to_str
@@ -17383,12 +17537,23 @@ impl TypeChecker {
         argument_places:$std::List[Place]
         before_arguments:u64
     {
+        before_arguments argument_places parameter_type.is_exclusive_borrow borrow_access
+        self.report_place_loan_conflict
+    }
+
+    fn report_place_loan_conflict
+        self:mut$TypeChecker
+        access:LoanAccess
+        argument_places:$std::List[Place]
+        before_arguments:u64
+    {
+        std::List[std::String]::new = ignored_bindings
         for place in argument_places.iter do
             if
-                parameter_type.is_exclusive_borrow before_arguments place
-                self.find_conflicting_loan std::Option::Some(conflict) is
+                std::Option[u64]::None ignored_bindings access before_arguments place
+                self.find_conflicting_loan_except std::Option::Some(conflict) is
             then
-                if parameter_type.is_exclusive_borrow then " exclusively" else "" fi = qualifier
+                if access LoanAccess::Shared is then "" else " exclusively" fi = qualifier
                 conflict f"Cannot borrow `{self.scope place.format}`{qualifier} while it is borrowed"
                 self.report_loan_conflict
                 return
