@@ -1614,6 +1614,7 @@ pub enum Type derives std::Clone {
     Generic(GenericType)
     Function(FunctionType)
     TypeVar(std::String)
+    TraitSelf
     Const(ConstType)
 }
 
@@ -1704,6 +1705,20 @@ pub fn apply_borrow_type target:Type access:BorrowAccess -> Type {
     target std::Shared::new access Type::Borrow
 }
 
+enum TypeSubstitution {
+    Bindings($std::Map[std::String Type])
+    Receiver($Type)
+}
+
+impl TypeSubstitution {
+    fn get self:$TypeSubstitution name:$std::String -> std::Option[$Type] {
+        self match
+            TypeSubstitution::Bindings(bindings) => name bindings.get
+            TypeSubstitution::Receiver(_) => std::Option[$Type]::None
+        end
+    }
+}
+
 impl Type {
     pub fn borrow_target self:$Type -> std::Option[$Type] {
         if self Type::Borrow(_ target) is then
@@ -1765,6 +1780,7 @@ impl Type {
 
     pub fn format self:$Type -> std::String {
         self match
+            Type::TraitSelf => TRAIT_SELF_TYPE.to_str
             Type::Unknown => "".to_str
             Type::Placeholder => "?".to_str
             Type::Missing => "<missing>".to_str
@@ -1869,11 +1885,21 @@ impl Type {
         if bindings.is_empty then
             self.clone return
         fi
+        bindings TypeSubstitution::Bindings self.apply_substitution
+    }
+
+    fn apply_substitution self:$Type substitution:$TypeSubstitution -> Type {
         self match
+            Type::TraitSelf => {
+                substitution match
+                    TypeSubstitution::Receiver(receiver) => receiver.clone
+                    TypeSubstitution::Bindings(_) => Type::TraitSelf
+                end
+            }
             Type::Unknown | Type::Placeholder | Type::Missing => self.clone
             Type::IntegerLiteral | Type::FloatLiteral | Type::Builtin(_) => self.clone
             Type::TypeVar(name) => {
-                if name bindings.get std::Option::Some(bound) is then
+                if name substitution.get std::Option::Some(bound) is then
                     bound.clone
                 else
                     name.clone Type::TypeVar
@@ -1881,35 +1907,35 @@ impl Type {
             }
             Type::Const(const_type) => {
                 if const_type.argument ConstArgument::Symbolic(name) is then
-                    if name bindings.get std::Option::Some(bound) is then
+                    if name substitution.get std::Option::Some(bound) is then
                         bound.clone return
                     fi
                 fi
                 self.clone
             }
-            Type::Borrow(access target) => access bindings target.get.substitute apply_borrow_type
+            Type::Borrow(access target) => access substitution target.get.apply_substitution apply_borrow_type
             Type::Generic(generic) => {
                 generic.base = base: $std::String
                 if 0 generic.params.length == then
-                    if base.as_str bindings.get_str std::Option::Some(bound) is then
+                    if base substitution.get std::Option::Some(bound) is then
                         bound.clone return
                     fi
                     self.clone return
                 fi
                 std::List[Type]::new = new_params
                 for param in generic.params.iter do
-                    bindings param.substitute new_params.push
+                    substitution param.apply_substitution new_params.push
                 done
                 new_params base.clone GenericType::with_params Type::Generic
             }
             Type::Function(fn_type) => {
                 std::List[Type]::new = new_params
                 for param in fn_type.parameters.iter do
-                    bindings param.substitute new_params.push
+                    substitution param.apply_substitution new_params.push
                 done
                 std::List[Type]::new = new_returns
                 for ret in fn_type.return_types.iter do
-                    bindings ret.substitute new_returns.push
+                    substitution ret.apply_substitution new_returns.push
                 done
                 new_returns new_params FunctionType Type::Function
             }
@@ -2083,22 +2109,9 @@ impl Type {
         end
     }
 
-    pub fn is_self_type self:$Type -> bool {
-        self match
-            Type::Generic(generic) => {
-                0 generic.params.length == TRAIT_SELF_TYPE generic.base.as_str == &&
-            }
-            Type::TypeVar(name) => {
-                TRAIT_SELF_TYPE name.as_str ==
-            }
-            _ => {
-                false
-            }
-        end
-    }
-
     pub fn eq self:$Type other:$Type -> bool {
         self match
+            Type::TraitSelf => other Type::TraitSelf is
             Type::Unknown => other Type::Unknown is
             Type::Placeholder => other Type::Placeholder is
             Type::Missing => other Type::Missing is
@@ -2631,27 +2644,32 @@ pub fn stack_effect_matches effect_a:$StackEffect effect_b:$StackEffect -> bool 
 
 pub fn apply_type_subs_to_stack_effect
     effect:$StackEffect
-    subs:mut$std::Map[std::String Type]
+    subs:$std::Map[std::String Type]
 -> StackEffect {
+    if subs.is_empty then
+        effect.clone return
+    fi
+    subs TypeSubstitution::Bindings effect substitute_stack_effect
+}
+
+pub fn resolve_trait_stack_effect effect:$StackEffect self_type:$Type -> StackEffect {
+    self_type TypeSubstitution::Receiver effect substitute_stack_effect
+}
+
+fn substitute_stack_effect effect:$StackEffect substitution:$TypeSubstitution -> StackEffect {
     std::List[Parameter]::new = params
     for param in effect.parameters.iter do
-        subs param.typ.substitute = new_typ
+        substitution param.typ.apply_substitution = new_typ
         param.location.clone param.name.clone new_typ Parameter params.push
     done
     std::List[Type]::new = returns
     for return_type in effect.return_types.iter do
-        subs return_type.substitute returns.push
+        substitution return_type.apply_substitution returns.push
     done
     effect.clone = resolved
     params resolved StackEffect::set_parameters
     returns resolved StackEffect::set_return_types
     resolved
-}
-
-pub fn resolve_trait_stack_effect effect:$StackEffect self_type:$Type -> StackEffect {
-    std::Map[std::String Type]::new = substitutions
-    self_type.clone TRAIT_SELF_TYPE substitutions.set_str
-    substitutions effect apply_type_subs_to_stack_effect
 }
 
 # Lookup functions (string -> enum ordinal)
