@@ -965,6 +965,136 @@ impl common::Type {
     }
 }
 
+# A declaration can have several finite specializations in one recursive chain.
+# Track which parameter receives each symbol, including applications nested
+# inside other arguments. Checked type facts include those arguments too.
+struct AggregateParameter derives std::Clone std::Eq std::Hashable {
+    name:  std::String
+    index: i64
+}
+
+struct ParameterUse {
+    target: AggregateParameter
+    growth: std::Option[common::GenericType]
+}
+
+fn collect_parameter_uses typ:$common::Type symbol:$str uses:mut$std::List[ParameterUse] {
+    typ.dereference match
+        common::Type::Generic(application) => {
+            for
+                position in application
+                    .params
+                    .iter
+                    .enumerate
+            do
+                position.second = argument
+                if symbol argument.type_contains_var ! then
+                    continue
+                fi
+                # A borrow of a borrow collapses during substitution. Only
+                # nominal and function types add a permanent layer.
+                argument.dereference = inner
+                if inner common::Type::Generic is inner common::Type::Function is || then
+                    application.clone std::Option::Some
+                else
+                    std::Option[common::GenericType]::None
+                fi = growth
+                position.first application.base.clone AggregateParameter = target
+                growth target ParameterUse uses.push
+                uses symbol argument collect_parameter_uses
+            done
+        }
+        common::Type::Function(effect) => {
+            for parameter in effect.parameters.iter do
+                uses symbol parameter collect_parameter_uses
+            done
+            for result in effect.return_types.iter do
+                uses symbol result collect_parameter_uses
+            done
+        }
+        _ => {}
+    end
+}
+
+fn reaches_parameter
+    current:$AggregateParameter
+    target:$AggregateParameter
+    edges:$std::Map[AggregateParameter std::List[ParameterUse]]
+    visited:mut$std::Set[AggregateParameter]
+-> bool {
+    if current target == then
+        true return
+    fi
+    if current visited.has then
+        false return
+    fi
+    current.clone visited.add
+    if current edges.get std::Option::Some(uses) is then
+        for edge in uses.iter do
+            if visited edges target edge.target reaches_parameter then
+                true return
+            fi
+        done
+    fi
+    false
+}
+
+fn find_expanding_aggregates store:$common::SymbolStore -> std::Map[std::String common::Type] {
+    std::Map[AggregateParameter std::List[ParameterUse]]::new = edges
+    for entry in store.structs.iter do
+        entry.second = shape
+        for
+            parameter in shape
+                .type_vars
+                .iter
+                .enumerate
+        do
+            parameter.second.as_str = symbol
+            std::List[ParameterUse]::new = uses
+            for member in shape.members.iter do
+                uses symbol member.typ collect_parameter_uses
+            done
+            uses parameter.first shape.name.clone AggregateParameter edges.set
+        done
+    done
+    for entry in store.enums.iter do
+        entry.second = shape
+        for
+            parameter in shape
+                .type_vars
+                .iter
+                .enumerate
+        do
+            parameter.second.as_str = symbol
+            std::List[ParameterUse]::new = uses
+            for variant in shape.variant_types.iter do
+                for member in variant.second.iter do
+                    uses symbol member collect_parameter_uses
+                done
+            done
+            uses parameter.first shape.name.clone AggregateParameter edges.set
+        done
+    done
+    # A constructor grows without bound only if the wrapped argument
+    # can flow back to the same parameter. A reset to a fixed type stops it.
+    std::Map[std::String common::Type]::new = expanding
+    for entry in edges.iter do
+        for edge in entry.second.iter do
+            if edge.growth std::Option::Some(application) is then
+                std::Set[AggregateParameter]::new = visited
+                if visited edges entry.first edge.target reaches_parameter then
+                    application.clone common::Type::Generic entry
+                        .first
+                        .name
+                        .clone expanding.set
+                    break
+                fi
+            fi
+        done
+    done
+    expanding
+}
+
 fn does_cleanup_observe_borrow typ:$common::Type store:mut$common::SymbolStore -> bool {
     std::Set[common::GenericType]::new store typ does_nested_cleanup_observe_borrow
 }
@@ -982,10 +1112,20 @@ fn does_nested_cleanup_observe_borrow
     if generic visited.has then
         false return
     fi
-    generic.clone visited.add
     if store typ common::find_drop_function_name.is_some store typ.has_borrow && then
         true return
     fi
+    # Check hooks and children before cutting a growing path. Keep any
+    # possible borrow at the cut, even in a body that is never specialized.
+    generic.base store.expanding_aggregates.has = expanding
+    if expanding then
+        for ancestor in visited.iter do
+            if ancestor.base generic.base == then
+                store typ.has_borrow return
+            fi
+        done
+    fi
+    generic.clone visited.add
 
     std::List[common::Type]::new = child_types
     if typ.array_parameters std::Option::Some(parameters) is then
@@ -1009,6 +1149,11 @@ fn does_nested_cleanup_observe_borrow
             true return
         fi
     done
+    # Siblings can carry different hooks, so only active growing types
+    # belong in the path. Completed finite specializations stay memoized.
+    if expanding then
+        generic visited.remove
+    fi
     false
 }
 
@@ -3104,7 +3249,8 @@ impl SemanticChecks {
         done
     }
 
-    fn stage_accessors self:mut$SemanticChecks store:mut$common::SymbolStore {
+    fn stage_declarations self:mut$SemanticChecks store:mut$common::SymbolStore {
+        store find_expanding_aggregates = store.expanding_aggregates
         for
             name in store
                 .member_accessors
@@ -3241,7 +3387,7 @@ impl SemanticSession {
         bodies:std::Map[std::String source_body::SourceBody]
     -> SemanticSession {
         bodies checks.stage_sources
-        store checks.stage_accessors
+        store checks.stage_declarations
         checks store SemanticSession
     }
 
@@ -9994,7 +10140,7 @@ pub fn type_satisfies_trait
 -> bool {
     SemanticChecks::new = checks
     bodies.clone checks.stage_sources
-    store checks.stage_accessors
+    store checks.stage_declarations
     checks diagnostics store function_opt trait_type receiver check_trait_satisfaction = result
     result
 }
@@ -15672,7 +15818,7 @@ pub fn check_ops
 -> common::StackEffect {
     SemanticChecks::new = checks
     bodies.clone checks.stage_sources
-    store checks.stage_accessors
+    store checks.stage_declarations
     BodyCheckOptions {
         require_empty_final_stack: require_empty_final_stack
         infer_parameters: false

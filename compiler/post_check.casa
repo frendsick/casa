@@ -245,6 +245,103 @@ pub fn function_receiver_bindings
     bindings
 }
 
+# Collect reachable declarations without expanding concrete specializations.
+# Visit actual type arguments first, then each declaration's unsubstituted fields
+# once. Type variables in those fields refer to arguments already visited.
+pub fn collect_aggregate_declarations
+    typ:$common::Type
+    store:$common::SymbolStore
+    aggregates:mut$std::Set[std::String]
+{
+    if typ common::Type::Borrow(_ target) is then
+        aggregates store target.get collect_aggregate_declarations
+    elif typ common::Type::Generic(generic) is then
+        for argument in generic.params.iter do
+            aggregates store argument collect_aggregate_declarations
+        done
+        if generic.base aggregates.has then
+            return
+        fi
+        if generic.base store.structs.get std::Option::Some(shape) is then
+            generic.base.clone aggregates.add
+            for member in shape.members.iter do
+                aggregates store member.typ collect_aggregate_declarations
+            done
+        elif generic.base store.enums.get std::Option::Some(shape) is then
+            generic.base.clone aggregates.add
+            for variant in shape.variant_types.iter do
+                for member in variant.second.iter do
+                    aggregates store member collect_aggregate_declarations
+                done
+            done
+        fi
+    elif typ common::Type::Function(function) is then
+        for parameter in function.parameters.iter do
+            aggregates store parameter collect_aggregate_declarations
+        done
+        for result in function.return_types.iter do
+            aggregates store result collect_aggregate_declarations
+        done
+    fi
+}
+
+# Check only concrete bodies selected for specialization. An unused declaration
+# never needs drop targets or checked type facts.
+fn validate_aggregate_expansions
+    body:$semantic_body::Body
+    declaration:std::Option[$common::Function]
+    store:$common::SymbolStore
+    diagnostics:mut$error::Diagnostics
+-> bool {
+    if diagnostics.has_errors then
+        false return
+    fi
+    if store.expanding_aggregates.is_empty then
+        true return
+    fi
+    std::Set[std::String]::new = aggregates
+    { = typ: $common::Type aggregates store typ collect_aggregate_declarations } = visitor
+    visitor body.visit_types
+    if declaration std::Option::Some(function) is then
+        for capture in function.captures.iter do
+            aggregates store capture.typ collect_aggregate_declarations
+        done
+        for
+            result in function
+                .stack_effect
+                .return_types
+                .iter
+        do
+            aggregates store result collect_aggregate_declarations
+        done
+        function.variables body.collect_storage_variables
+    else
+        store.variables.values body.collect_storage_variables
+    fi = variables
+    for variable in variables.iter do
+        aggregates store variable.typ collect_aggregate_declarations
+    done
+    for name in aggregates.iter do
+        if name store.expanding_aggregates.get std::Option::Some(application) is then
+            if name store.structs.get std::Option::Some(shape) is then
+                shape.location
+            else
+                name store
+                    .enums
+                    .get
+                    .unwrap
+                    .location
+            fi = location: $common::Location
+            location.file.as_str name.as_str store.format_name_for_source = source_name
+            location.file.as_str application store.format_type_for_source = child
+            location f"Recursive specialization of `{source_name}` expands its type arguments indefinitely through `{child}`"
+            common::ErrorKind::TypeMismatch diagnostics.record_error_string
+            false return
+        fi
+    done
+    true
+}
+
 # Specialization owns its traversal state and updates only explicit dependencies.
 struct SemanticSpecializer {
     store:       mut$common::SymbolStore
@@ -320,6 +417,19 @@ impl SemanticSpecializer {
         fi
         name.to_str self.processed.add
         self.diagnostics self.store name self.checks.ensure_function drop
+        if
+            self
+                .store
+                .expanding_aggregates
+                .is_empty !
+        then
+            if name self.checks.find_body std::Option::Some(body) is then
+                name self.store.get_function = owner
+                if self.diagnostics self.store owner body validate_aggregate_expansions ! then
+                    return
+                fi
+            fi
+        fi
         if name self.store.get_function std::Option::Some(declaration) is then
             declaration.captures.clone
         else
@@ -941,7 +1051,7 @@ pub fn specialize
 -> semantics::AnalysisBody {
     root match
         semantics::AnalysisBody::Checked(body) => {
-            if diagnostics.has_errors then
+            if diagnostics store std::Option[$common::Function]::None body validate_aggregate_expansions ! then
                 body semantics::AnalysisBody::RejectedChecked
             else
                 std::Set[common::Type]::new std::Set[std::String]::new diagnostics checks store

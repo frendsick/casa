@@ -289,6 +289,87 @@ pub fn test_unreachable_generic_reference_preserves_cycle_error {
     "unreachable reference cannot change recursive type arguments" common::ErrorKind::TypeMismatch result.get_diagnostics helpers::diagnostics_has_error_kind test::assert_true
 }
 
+pub fn test_recursive_aggregate_expansion {
+    "recursive_aggregate_expansion" test::test_start
+    "struct Box[T] { value:T } enum Tree[T] { End Branch(Tree[Box[T]]) }" = declarations
+    declarations "Tree" str::find.unwrap = declaration_offset
+    for use in ["Tree[i64]::End drop", "size_of[Tree[i64]] print"].iter do
+        error::Diagnostics::new = diagnostics
+        f"{declarations} {use}" = source
+        diagnostics source.as_str typecheck_source = result
+        diagnostics "recursive declarations resolve" helpers::assert_no_errors
+        result.get_diagnostics "one expansion diagnostic" 1 helpers::assert_error_count
+        result.get_diagnostics "diagnostic names the growing specialization"
+        "Recursive specialization of `Tree` expands its type arguments indefinitely through `Tree[Box[T]]`"
+        helpers::assert_error_contains
+        for
+            entry in result
+                .get_diagnostics
+                .entries
+                .iter
+        do
+            if entry error::Diagnostic::Error(failure) is then
+                "expansion diagnostic kind" common::ErrorKind::TypeMismatch failure.kind test::assert_eq
+                "diagnostic points at Tree" declaration_offset failure
+                    .location
+                    .span
+                    .offset test::assert_eq
+            fi
+        done
+    done
+    for
+        source in [
+            "enum Tree[T] { End Branch(Next[T]) } struct Next[U] { child:Tree[Box[U]] } size_of[Tree[i64]] drop",
+            "enum Tree[A B] { End Branch(Tree[Box[B] A]) } Tree[i64 str]::End drop",
+            "struct Empty[T] {} enum Tree[T] { End Branch(Empty[Tree[Box[T]]]) } Tree[i64]::End drop",
+            "enum Tree[T] { End Branch(fn[$Tree[Box[T]] -> i64]) } size_of[Tree[i64]] drop",
+            "enum Tree[T] { End Branch(Tree[fn[T -> T]]) } fn consume x:Tree[i64] { x drop } Tree[i64]::End consume",
+        ].iter
+    do
+        error::Diagnostics::new = diagnostics
+        "struct Box[T] { value:T } " source str::concat = code
+        diagnostics code.as_str typecheck_source = result
+        diagnostics "recursive declaration resolves" helpers::assert_no_errors
+        result.get_diagnostics source "expands its type arguments indefinitely" helpers::assert_error_contains
+    done
+}
+
+pub fn test_expanding_aggregate_cleanup_borrows {
+    "expanding_aggregate_cleanup_borrows" test::test_start
+    for
+        declaration in [
+            "enum Tree[T] { End($Resource) Branch(Tree[Box[T]]) } impl Tree { fn drop[T] self:mut$Tree[T] {} } fn make x:$Resource -> Tree[i64] { x Tree[i64]::End }",
+            "struct Guard { owner:$Resource } impl Guard { fn drop self:mut$Guard { self.owner.id print } } enum Maybe[U] { End Some(U) } struct Tree[T] { value:Guard other:Maybe[Tree[Box[T]]] } fn make x:$Resource -> Tree[i64] { Maybe[Tree[Box[i64]]]::End x Guard Tree }",
+        ].iter
+    do
+        error::Diagnostics::new = diagnostics
+        f"struct Resource \{ id:i64 \} struct Box[T] \{ value:T \} {declaration} fn unused \{ 1 Resource = owner owner make = guard owner drop guard drop \}" = source
+        diagnostics source.as_str typecheck_source = result
+        diagnostics "unused function resolves" helpers::assert_no_errors
+        result.get_diagnostics "cleanup keeps the owner borrowed even in an unused function"
+        "Cannot move owner `owner` while it is borrowed" helpers::assert_error_contains
+    done
+}
+
+pub fn test_finite_aggregate_specializations {
+    "finite_aggregate_specializations" test::test_start
+    for
+        source in [
+            "enum Tree[A B] { End Branch(Tree[B A]) } Tree[i64 str]::End drop size_of[Tree[i64 str]] drop",
+            "enum Tree[A B] { End Branch(Tree[Box[B] i64]) } Tree[str str]::End drop size_of[Tree[str str]] drop",
+            "enum Tree[T] { End Branch(Tree[$T]) } size_of[Tree[i64]] drop",
+            "enum Tree[T] { End Branch(Tree[Box[T]]) } fn unused x:Tree[i64] { x drop } 1 print",
+        ].iter
+    do
+        error::Diagnostics::new = diagnostics
+        "struct Box[T] { value:T } " source str::concat = code
+        diagnostics code.as_str typecheck_source = result
+        diagnostics source helpers::assert_no_errors
+        result.get_diagnostics source helpers::assert_no_errors
+        source result.into_checked_program.is_ok test::assert_true
+    done
+}
+
 pub fn test_recipe_cycle_shared_subgraphs {
     "recipe_cycle_shared_subgraphs" test::test_start
     error::Diagnostics::new = diagnostics
@@ -644,6 +725,9 @@ pub fn run_tests {
     test_unreachable_source_preserves_type_errors
     test_rejection_propagates_only_through_reachable_calls
     test_unreachable_generic_reference_preserves_cycle_error
+    test_recursive_aggregate_expansion
+    test_expanding_aggregate_cleanup_borrows
+    test_finite_aggregate_specializations
     test_recipe_cycle_shared_subgraphs
     test_recipe_cycle_preserves_mutual_binding_changes
     test_recipe_cycle_components_preserve_independent_bindings
