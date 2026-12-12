@@ -8,14 +8,8 @@ import "semantics" as semantics
 import "error" as error
 import "semantic_body" as semantic_body
 
-pub enum SymbolPart derives std::Eq std::Copy {
-    Whole
-    TypeName
-    Separator
-    MemberName
-}
-
 pub enum DocumentSymbolKind derives std::Eq std::Copy {
+    Constant
     Function
     Variable
     Struct
@@ -346,17 +340,26 @@ fn format_struct_hover
     is_extern:bool
     store:$common::SymbolStore
     file:$str
+    written:$str
 -> std::String {
     std::String::new = builder
     if is_extern then
         "extern " builder.append
     fi
     "struct " builder.append
-    file name store.format_name_for_source.as_str builder.append
+    if written.is_empty then
+        file name store.format_name_for_source.as_str builder.append
+    else
+        written builder.append
+    fi
+    written common::source_reference_head = alias
     " { " builder.append
     std::List[std::String]::new = members
     for member in fields.iter do
-        file member.typ store.format_type_for_source = type_name
+        if file f"{name}::{member.name}".as_str store.is_private_from then
+            continue
+        fi
+        alias.as_str file member.typ store.format_type_via_alias = type_name
         f"{member.name}: {type_name}" members.push
     done
     ", " members.join_strings.as_str builder.append
@@ -369,8 +372,9 @@ impl common::CasaStruct {
         self:$common::CasaStruct
         store:$common::SymbolStore
         file:$str
+        written:$str
     -> std::String {
-        file store self.is_extern self.members self.name.as_str format_struct_hover
+        written file store self.is_extern self.members self.name.as_str format_struct_hover
     }
 }
 
@@ -379,8 +383,9 @@ impl semantic_body::OccurrenceStruct {
         self:$semantic_body::OccurrenceStruct
         store:$common::SymbolStore
         file:$str
+        written:$str
     -> std::String {
-        file store self.is_extern self.members self.name.as_str format_struct_hover
+        written file store self.is_extern self.members self.name.as_str format_struct_hover
     }
 }
 
@@ -410,8 +415,7 @@ fn project_source_occurrence
 }
 
 struct IndexBuilder {
-    declarations:      std::Set[std::String]
-    # Source function names in store order, with positions keyed by the text before the first `::`.
+    # Member positions are indexed by the receiver selected when building the declaration.
     function_names:    std::List[std::String]
     receiver_names:    std::Map[std::String std::List[u64]]
     root_occurrences:  std::List[ProjectionOperation]
@@ -427,34 +431,37 @@ struct IndexBuilder {
     visible_bindings:  std::Map[std::String std::Map[std::String std::List[u64]]]
     # Method candidates by receiver format. Completion triggers repeat few receivers.
     receiver_methods:  std::Map[std::String std::List[CompletionCandidate]]
+    # Every occurrence of the same qualifier in one file shares its candidates.
+    qualified:         std::Map[std::String std::Shared[std::List[CompletionCandidate]]]
 }
 
-fn index_receiver_names names:$std::List[std::String] -> std::Map[std::String std::List[u64]] {
+fn index_receiver_names
+    names:$std::List[std::String]
+    store:$common::SymbolStore
+-> std::Map[std::String std::List[u64]] {
     std::Map[std::String std::List[u64]]::new = receivers
-    0 = index: u64
-    for name in names.iter do
-        if name.as_str "::" str::find std::Option::Some(separator) is then
-            name.as_str 0 separator str::substring = receiver
-            if receiver.as_str receivers.has_str ! then
-                std::List[u64]::new receiver.clone receivers.set
+    for index in names.length 0 std::Range::new do
+        index names.get.unwrap = name
+        if name store.source_functions.has then
+            continue
+        fi
+        name.as_str store.get_function.unwrap = function
+        if function.member std::Option::Some(member) is then
+            if member.receiver receivers.has ! then
+                std::List[u64]::new member.receiver.clone receivers.set
             fi
-            index receiver.as_str receivers
-                .get_mut_str
+            index member.receiver receivers
+                .get_mut
                 .unwrap
                 .push
         fi
-        1 += index
     done
     receivers
 }
 
-fn declaration_key location:$common::Location -> std::String {
-    f"{location.span.offset}:{location.span.length}:{location.file}"
-}
-
 struct DocumentElement {
     pub op:       $ProjectionOperation
-    pub part:     SymbolPart
+    pub written:  std::String
     pub location: common::Location
 }
 
@@ -498,11 +505,14 @@ impl DocumentToken {
 }
 
 pub enum CompletionCandidate derives std::Clone {
+    Constant(std::String)
+    Trait(std::String)
     Function(std::String)
     Variable(common::Variable std::String)
     Keyword(common::KeywordKind)
     Intrinsic(common::IntrinsicKind)
-    Struct(common::CasaStruct std::String)
+    Struct(std::String std::String)
+    Namespace(std::String)
     Enum(std::String)
     EnumVariant(std::String)
     Method(std::String)
@@ -542,32 +552,38 @@ impl ProjectionSymbol {
     }
 }
 
-# A qualified name splits at its last `::`. The type part excludes module prefixes.
-# Members after explicit type arguments already have their own token location.
-fn get_symbol_location source:$str op:$ProjectionOperation part:$SymbolPart -> common::Location {
-    if part SymbolPart::Whole is then
-        op.location.clone return
+# Only the final written segment belongs to the operation. Earlier segments
+# retain their own source references regardless of which method was selected.
+fn operation_name source:$str op:$ProjectionOperation -> common::Location std::String {
+    if
+        op.value semantic_body::OccurrenceValue::FnCall is
+        op.value semantic_body::OccurrenceValue::FnPush is ||
+        op.value semantic_body::OccurrenceValue::PushEnumVariant is ||
+        op.value semantic_body::OccurrenceValue::StructNew is ||
+    then
+        op.location.span = span
+        source span.offset span.length str::substring = written
+        written.as_str common::path_name_spans.name copy = member
+        if written.as_str "&" str::starts_with then
+            written.as_str 1 written.length 1 - str::substring = written
+        fi
+        if written.as_str "::" str::contains ! then
+            # Explicit arguments can leave only the final member on the operation.
+            if 2 span.offset <= then
+                if source span.offset 2 - 2 str::substring.as_str "::" == then
+                    span.offset 2 - source extract_type_before = receiver
+                    if receiver.as_str "::" str::contains then
+                        f"{receiver}::{written}" = written
+                    fi
+                fi
+            fi
+            if written.as_str "::" str::contains ! then
+                std::String::new = written
+            fi
+        fi
+        member.length span.offset member.offset + op.location.with_span written return
     fi
-    op
-        .location
-        .span
-        .offset = start
-    source start op
-        .location
-        .span
-        .length str::substring = spelling
-    spelling.as_str common::path_name_spans = spans
-    spans
-        .qualifier
-        .clone
-        .unwrap = type_span
-    spans.name copy = member_span
-    part copy match
-        SymbolPart::TypeName => type_span.length start type_span.offset + op.location.with_span
-        SymbolPart::Separator => 2 start member_span.offset + 2 - op.location.with_span
-        SymbolPart::MemberName => member_span.length start member_span.offset + op.location.with_span
-        SymbolPart::Whole => op.location.clone
-    end
+    op.location.clone std::String::new
 }
 
 pub fn extract_word_before source:$str offset:u64 -> std::String {
@@ -576,7 +592,7 @@ pub fn extract_word_before source:$str offset:u64 -> std::String {
     while 0 start_pos != do
         1 -= start_pos
         start_pos source.at.unwrap = character
-        if character.is_alpha ! character.is_digit ! && character '_' != && then
+        if character common::is_delimiter_char character.is_space || then
             1 += start_pos
             break
         fi
@@ -602,13 +618,16 @@ pub fn extract_type_before source:$str offset:u64 -> std::String {
             1 -= bracket_depth
         elif 0 bracket_depth != then
             continue
-        elif
-            character.is_alpha
-            character.is_digit ||
-            character '_' == ||
-            character ':' == ||
-            character '$' == || !
-        then
+        elif character ':' == then
+            if 0 start_pos != then
+                if ':' start_pos 1 - source.at.unwrap == then
+                    1 -= start_pos
+                    continue
+                fi
+            fi
+            1 += start_pos
+            break
+        elif character common::is_delimiter_char character.is_space || character '&' == || then
             1 += start_pos
             break
         fi
@@ -674,37 +693,6 @@ pub fn infer_literal_type text:$str -> std::Option[common::Type] {
     std::Option[common::Type]::None
 }
 
-# A qualified struct name has no member. Its module prefix is not a type. A match
-# arm or `is` check is located at a pattern and has no symbol. Its whole-token
-# occurrence leaves the pattern names to the narrower type reference occurrences.
-fn is_qualified_operation source:$str op:$ProjectionOperation -> bool {
-    if
-        0 op
-            .location
-            .span
-            .length == op.value semantic_body::OccurrenceValue::StructNew is ||
-        op.value semantic_body::OccurrenceValue::MatchArm is ||
-        op.value semantic_body::OccurrenceValue::Other is ||
-    then
-        false return
-    fi
-    source op
-        .location
-        .span
-        .offset op
-        .location
-        .span
-        .length str::substring.as_str "::" str::contains
-}
-
-fn classify_qualified_member op_value:$semantic_body::OccurrenceValue -> DocumentTokenKind {
-    if op_value semantic_body::OccurrenceValue::PushEnumVariant is then
-        DocumentTokenKind::EnumMember
-    else
-        DocumentTokenKind::Function
-    fi
-}
-
 pub fn find_keyword_before
     source:$str
     file_path:$str
@@ -729,13 +717,23 @@ pub fn find_keyword_before
 }
 
 impl common::Function {
-    pub fn format_hover self:$common::Function store:$common::SymbolStore file:$str -> std::String {
+    pub fn format_hover
+        self:$common::Function
+        store:$common::SymbolStore
+        file:$str
+        written:$str
+    -> std::String {
         std::String::new = builder
         if self.is_unsafe then
             "unsafe " builder.append
         fi
         "fn " builder.append
-        file self.name.as_str store.format_name_for_source.as_str builder.append
+        written common::source_reference_head = alias
+        if written.is_empty then
+            file self.name.as_str store.format_name_for_source.as_str builder.append
+        else
+            written builder.append
+        fi
         if
             0 self
                 .stack_effect
@@ -751,9 +749,9 @@ impl common::Function {
                     .iter
             do
                 if "" parameter.name != then
-                    f"{parameter.name}:{file parameter.typ store.format_type_for_source}"
+                    f"{parameter.name}:{alias.as_str file parameter.typ store.format_type_via_alias}"
                 else
-                    file parameter.typ store.format_type_for_source
+                    alias.as_str file parameter.typ store.format_type_via_alias
                 fi
                 parameters.push
             done
@@ -773,7 +771,7 @@ impl common::Function {
                     .return_types
                     .iter
             do
-                file return_type store.format_type_for_source return_types.push
+                alias.as_str file return_type store.format_type_via_alias return_types.push
             done
             " " return_types.join_strings.as_str builder.append
         else
@@ -792,10 +790,15 @@ impl common::CasaTrait {
         self:$common::CasaTrait
         store:$common::SymbolStore
         file:$str
+        written:$str
     -> std::String {
         std::String::new = builder
         "trait " builder.append
-        file self.name.as_str store.format_name_for_source.as_str builder.append
+        if written.is_empty then
+            file self.name.as_str store.format_name_for_source.as_str builder.append
+        else
+            written builder.append
+        fi
         if 0 self.type_params.length != then
             "[" builder.append
             " " self
@@ -807,7 +810,7 @@ impl common::CasaTrait {
         if 0 self.supertraits.length != then
             std::List[std::String]::new = supertraits
             for supertrait in self.supertraits.iter do
-                file supertrait.to_type store.format_type_for_source supertraits.push
+                written common::source_reference_head.as_str file supertrait.to_type store.format_type_via_alias supertraits.push
             done
             ": " builder.append
             " + " supertraits.join_strings.as_str builder.append
@@ -824,10 +827,19 @@ impl common::CasaTrait {
 }
 
 impl common::CasaEnum {
-    pub fn format_hover self:$common::CasaEnum store:$common::SymbolStore file:$str -> std::String {
+    pub fn format_hover
+        self:$common::CasaEnum
+        store:$common::SymbolStore
+        file:$str
+        written:$str
+    -> std::String {
         std::String::new = builder
         "enum " builder.append
-        file self.name.as_str store.format_name_for_source.as_str builder.append
+        if written.is_empty then
+            file self.name.as_str store.format_name_for_source.as_str builder.append
+        else
+            written builder.append
+        fi
         " { " builder.append
         ", " self
             .variants
@@ -879,11 +891,12 @@ impl IndexBuilder {
             checked_store = store
             checked_bindings = bindings
         fi
+        std::Map[std::String std::Shared[std::List[CompletionCandidate]]]::new
         std::Map[std::String std::List[CompletionCandidate]]::new bindings index_visible_bindings
         store.get_source_function_names = function_names
-        function_names index_receiver_names = receiver_names
+        store function_names index_receiver_names = receiver_names
         bindings file_path source sources diagnostics store std::List[ProjectionOperation]::new body_occurrences root_occurrences
-        receiver_names function_names std::Set[std::String]::new IndexBuilder
+        receiver_names function_names IndexBuilder
     }
 
     fn get_function_occurrences self:$IndexBuilder name:$str -> $std::List[ProjectionOperation] {
@@ -941,20 +954,7 @@ impl IndexBuilder {
                 continue
             fi
             if op.token_kind.clone std::Option::Some(kind) is then
-                if
-                    op.value semantic_body::OccurrenceValue::FnCall is
-                    op.value semantic_body::OccurrenceValue::FnPush is ||
-                    op.value semantic_body::OccurrenceValue::PushEnumVariant is ||
-                    op self.source.as_str is_qualified_operation &&
-                then
-                    SymbolPart::TypeName op self.source.as_str get_symbol_location self.locate
-                    DocumentTokenKind::Type DocumentToken tokens.push
-                    SymbolPart::MemberName op self.source.as_str get_symbol_location self.locate
-                    op.value classify_qualified_member
-                    DocumentToken tokens.push
-                else
-                    op.location self.locate kind copy DocumentToken tokens.push
-                fi
+                op self.source.as_str operation_name drop self.locate kind copy DocumentToken tokens.push
             fi
         done
     }
@@ -982,11 +982,16 @@ impl IndexBuilder {
         for
             reference in self
                 .store
-                .type_references
+                .source_references
                 .iter
         do
-            if reference.location.file self.file_path == reference.variant.is_none && then
-                if reference.name.as_str self.find_type_symbol.is_some then
+            if
+                reference.location.file self.file_path ==
+                reference.kind common::ReferenceKind::Type is reference.kind common::ReferenceKind::Qualifier is || &&
+            then
+                if
+                    self.file_path.as_str reference.name.as_str self.store.is_private_from ! reference.name.as_str self.find_type_symbol.is_some &&
+                then
                     reference.location self.locate DocumentTokenKind::Type DocumentToken tokens.push
                 fi
             fi
@@ -995,7 +1000,7 @@ impl IndexBuilder {
         for function_name in self.collect_document_functions.iter do
             function_name.as_str self.lookup_function.unwrap = function
             tokens function.name.as_str self.get_function_occurrences self.collect_operation_tokens
-            if function self.has_source_declaration then
+            if function.origin common::FunctionOrigin::Named is then
                 tokens DocumentTokenKind::Function "fn" function.location self.collect_declaration_token
                 if function.is_unsafe then
                     if
@@ -1042,108 +1047,84 @@ impl IndexBuilder {
         tokens
     }
 
-    pub fn find_completion_candidates
-        self:mut$IndexBuilder
-        position:$common::SourcePosition
-        trigger:$str
-    -> std::List[CompletionCandidate] {
-        position self.file_path.as_str self
-            .sources
-            .convert_position_to_offset
-            .unwrap = cursor_offset
-        if trigger "." == trigger ":" == || then
-            cursor_offset self.find_triggered_completion_candidates return
-        fi
-
-        std::List[CompletionCandidate]::new = candidates
-        for
-            function_name in self
-                .function_names
-                .iter
-        do
-            if
-                function_name self
+    fn collect_declaration_candidates
+        self:$IndexBuilder
+        names:$std::Map[std::String common::SourceBinding]
+        qualifier:$str
+        qualified:bool
+        candidates:mut$std::List[CompletionCandidate]
+    {
+        for entry in names.iter do
+            if entry.second common::SourceBinding::Declaration(key) is else
+                continue
+            fi
+            if self.file_path.as_str key.as_str self.store.is_private_from then
+                continue
+            fi
+            if qualified then f"{qualifier}::{entry.first}" else entry.first.clone fi = label
+            if key.as_str self.lookup_function std::Option::Some(function) is then
+                if function.origin common::FunctionOrigin::Named is function.member.is_none && then
+                    label CompletionCandidate::Function candidates.push
+                fi
+            elif
+                key self
                     .store
-                    .source_functions
+                    .constants
                     .has
             then
-                continue
+                label CompletionCandidate::Constant candidates.push
+            elif key.as_str self.lookup_trait.is_some then
+                label CompletionCandidate::Trait candidates.push
+            elif key.as_str self.lookup_struct std::Option::Some(declaration) is then
+                std::List[std::String]::new = members
+                for member in declaration.members.iter do
+                    f"{key}::{member.name}" = accessor
+                    if self.file_path.as_str accessor.as_str self.store.is_private_from then
+                        continue
+                    fi
+                    f"{member.name}: {qualifier self.file_path.as_str member.typ self.store.format_type_via_alias}" members.push
+                done
+                ", " members.join_strings label CompletionCandidate::Struct candidates.push
+            elif key.as_str self.lookup_enum.is_some then
+                label CompletionCandidate::Enum candidates.push
+            elif key self.receiver_names.get std::Option::Some(positions) is then
+                # A namespace introduced by impl is visible through its methods.
+                for position in positions.iter do
+                    position copy self
+                        .function_names
+                        .get
+                        .unwrap = function
+                    if self.file_path.as_str function.as_str self.store.is_private_from ! then
+                        label CompletionCandidate::Namespace candidates.push
+                        break
+                    fi
+                done
             fi
-            if self.file_path.as_str function_name.as_str self.store.is_private_from then
-                continue
-            fi
-            if
-                function_name.as_str self
-                    .store
-                    .get_function
-                    .unwrap
-                    .is_lambda
-            then
-                continue
-            fi
-            self.file_path.as_str function_name.as_str self.store.format_name_for_source = source_name
-            if source_name.as_str "__" str::starts_with source_name.as_str "::" str::contains || then
-                continue
-            fi
-            source_name CompletionCandidate::Function candidates.push
         done
+    }
 
-        for
-            struct_name in self
+    fn collect_scope_candidates self:$IndexBuilder -> std::List[CompletionCandidate] {
+        std::List[CompletionCandidate]::new = candidates
+        if
+            self.file_path.as_str self
                 .store
-                .structs
-                .keys
-                .iter
-        do
-            if self.file_path.as_str struct_name.as_str self.store.is_private_from then
-                continue
-            fi
-            self.file_path.as_str struct_name.as_str self.store.format_name_for_source = source_name
-            if source_name.as_str "__" str::starts_with then
-                continue
-            fi
-            struct_name self
-                .store
-                .structs
-                .get
-                .unwrap
-                .clone = declaration
-            source_name = declaration.name
-            std::String::new = members
-            for member_index in declaration.members.length 0 std::Range::new do
-                if 0 member_index != then
-                    ", " members.append
+                .module_bindings
+                .get_scope std::Option::Some(names) is
+        then
+            candidates false "" names self.collect_declaration_candidates
+            for binding in names.iter do
+                if binding.second common::SourceBinding::Module(file) is then
+                    if
+                        file.as_str self
+                            .store
+                            .module_bindings
+                            .get_scope std::Option::Some(imported) is
+                    then
+                        candidates true binding.first.as_str imported self.collect_declaration_candidates
+                    fi
                 fi
-                member_index declaration
-                    .members
-                    .get
-                    .unwrap = member
-                member.name.as_str members.append
-                ": " members.append
-                self.file_path.as_str member.typ self
-                    .store
-                    .format_type_for_source
-                    .as_str members.append
             done
-            members declaration CompletionCandidate::Struct candidates.push
-        done
-
-        for
-            enum_name in self
-                .store
-                .enums
-                .keys
-                .iter
-        do
-            if self.file_path.as_str enum_name.as_str self.store.is_private_from then
-                continue
-            fi
-            self.file_path.as_str enum_name.as_str self.store.format_name_for_source = source_name
-            if source_name.as_str "__" str::starts_with then
-                continue
-            fi
-            source_name CompletionCandidate::Enum candidates.push
-        done
+        fi
 
         [
             common::KeywordKind::Pub,
@@ -1253,8 +1234,6 @@ impl IndexBuilder {
         require_receiver:bool
     -> std::List[CompletionCandidate] {
         receiver_type.dereference = target
-        f"{target.format}::" = exact_prefix
-        f"{target.match_base}::" = base_prefix
         std::List[CompletionCandidate]::new = candidates
         std::Set[std::String]::new = method_names
         target.match_base target.format self.find_receiver_positions = positions
@@ -1263,9 +1242,7 @@ impl IndexBuilder {
                 .function_names
                 .get
                 .unwrap = function_name
-            if
-                function_name.as_str exact_prefix.as_str str::starts_with ! function_name.as_str base_prefix.as_str str::starts_with ! &&
-            then
+            if self.file_path.as_str function_name.as_str self.store.is_private_from then
                 continue
             fi
             function_name.as_str self
@@ -1277,32 +1254,25 @@ impl IndexBuilder {
                     continue
                 fi
             fi
-            function_name.as_str "::" str::split
-                .unwrap
-                .pop
-                .unwrap = method_name
-            if method_name.as_str method_names.has_str then
+            if function.member std::Option::Some(member) is else
                 continue
             fi
-            method_name method_names.add
-            function.name.clone CompletionCandidate::Method candidates.push
+            if member.name.as_str "drop" == member.name method_names.has || then
+                continue
+            fi
+            member.name.clone method_names.add
+            member.name.clone CompletionCandidate::Method candidates.push
         done
         candidates
     }
 
-    # Positions of names that can start with either receiver, in store order.
+    # Include both concrete and generic implementations in store order.
     fn find_receiver_positions
         self:$IndexBuilder
         exact:std::String
         base:std::String
     -> std::List[u64] {
         std::List[u64]::new = positions
-        if exact.as_str "::" str::contains base.as_str "::" str::contains || then
-            for position in self.function_names.length 0 std::Range::new do
-                position positions.push
-            done
-            positions return
-        fi
         if exact.as_str self.receiver_names.get_str std::Option::Some(found) is then
             found.clone positions.append
         fi
@@ -1315,17 +1285,72 @@ impl IndexBuilder {
         positions
     }
 
-    pub fn find_qualified_completion_candidates
+    # A trailing `::` can lack a following identifier. Use the same module
+    # lookup as a complete name, including inside explicit type arguments.
+    fn resolve_completion_type
+        self:$IndexBuilder
+        written:$common::Type
+    -> std::Option[common::Type] {
+        if written common::Type::Borrow(access target) is then
+            target.get self.resolve_completion_type ? = resolved
+            access resolved common::apply_borrow_type std::Option::Some return
+        fi
+        if written common::Type::Generic(generic) is then
+            if
+                self.file_path.as_str generic.base.as_str self.store.resolve_name common::NameResolution::Resolved(key) is
+            else
+                std::Option[common::Type]::None return
+            fi
+            if self.file_path.as_str key.as_str self.store.is_private_from then
+                std::Option[common::Type]::None return
+            fi
+            std::List[common::Type]::new = arguments
+            for parameter in generic.params.iter do
+                parameter self.resolve_completion_type ? arguments.push
+            done
+            arguments key common::GenericType::with_params common::Type::Generic std::Option::Some return
+        fi
+        written.clone std::Option::Some
+    }
+
+    fn find_qualified_completion_candidates
         self:mut$IndexBuilder
         type_name:$str
     -> std::List[CompletionCandidate] {
         std::List[CompletionCandidate]::new = candidates
-        if type_name self.lookup_enum std::Option::Some(casa_enum) is then
+        if
+            self.file_path.as_str self
+                .store
+                .module_bindings
+                .get_scope std::Option::Some(names) is
+        then
+            if type_name names.get_str std::Option::Some(common::SourceBinding::Module(file)) is then
+                if
+                    file.as_str self
+                        .store
+                        .module_bindings
+                        .get_scope std::Option::Some(imported) is
+                then
+                    candidates false type_name imported self.collect_declaration_candidates
+                fi
+                candidates return
+            fi
+        fi
+        if
+            type_name common::parse_type_str self.resolve_completion_type std::Option::Some(receiver_type) is
+        else
+            candidates return
+        fi
+        if
+            receiver_type
+                .dereference
+                .match_base
+                .as_str self.lookup_enum std::Option::Some(casa_enum) is
+        then
             for variant_name in casa_enum.variants.iter do
                 variant_name.clone CompletionCandidate::EnumVariant candidates.push
             done
         fi
-        type_name common::parse_type_str = receiver_type
         false receiver_type self.find_methods_for_type candidates.append
         candidates
     }
@@ -1358,6 +1383,9 @@ impl IndexBuilder {
             fi
             function_opt match
                 std::Option::Some(function) => {
+                    if self.file_path.as_str function.name.as_str self.store.is_private_from then
+                        std::Option[common::Type]::None return
+                    fi
                     if resolved_type function self.accepts_receiver ! then
                         std::Option[common::Type]::None return
                     fi
@@ -1382,20 +1410,22 @@ impl IndexBuilder {
         resolved_type std::Option::Some
     }
 
-    pub fn find_triggered_completion_candidates
+    fn find_triggered_completion_candidates
         self:mut$IndexBuilder
         offset:u64
-    -> std::List[CompletionCandidate] {
-        if 0 offset == then
-            std::List[CompletionCandidate]::new return
-        fi
+    -> std::Shared[std::List[CompletionCandidate]] {
         offset 1 - = position
 
         if 1 position <= then
             if self.source.as_str position 1 - 2 str::substring.as_str "::" == then
                 position 1 - self.source.as_str extract_type_before = type_name
                 if 0 type_name.length != then
-                    type_name.as_str self.find_qualified_completion_candidates return
+                    if type_name self.qualified.get std::Option::Some(cached) is then
+                        cached.clone return
+                    fi
+                    type_name.as_str self.find_qualified_completion_candidates std::Shared::new = items
+                    items.clone type_name self.qualified.set
+                    items return
                 fi
             fi
         fi
@@ -1408,88 +1438,36 @@ impl IndexBuilder {
         then
             position self.source.as_str extract_chain_before = chain
             if offset chain self.resolve_completion_chain_type std::Option::Some(receiver_type) is then
-                true receiver_type self.find_methods_for_type return
+                true receiver_type self.find_methods_for_type std::Shared::new return
             fi
         fi
 
-        std::List[CompletionCandidate]::new
+        std::List[CompletionCandidate]::new std::Shared::new
     }
 
-    # The type key that the written qualifier of a callable `element` names, or an empty
-    # string. `Plain::tag`, `Tagged::tag`, and `Plain::Tagged::tag` all resolve to
-    # `Plain::Tagged::tag`, so the written segment selects the receiver or the trait.
-    # Earlier receiver segments are retained as written type references.
-    fn find_qualifier_name self:$IndexBuilder element:$DocumentElement -> std::String {
-        element
-            .location
-            .file
-            .as_str = file
-        if file self.sources.get std::Option::Some(source) is then
-            source.as_str element
-                .location
-                .span
-                .offset element
-                .location
-                .span
-                .length str::substring = written
-            element
-                .op
-                .get_symbol_name
-                .as_str "::" str::split.unwrap = parts
-            # The last part is the member.
-            parts.length 1 - = position
-            while 0 position < do
-                1 -= position
-                position parts
-                    .get
-                    .unwrap
-                    .clone = key
-                if key.as_str "[" str::find std::Option::Some(bracket) is then
-                    key.as_str 0 bracket str::substring = key
-                fi
-                file key.as_str self.store.format_name_for_source = source_name
-                source_name.as_str common::path_name_spans.name copy = span
-                if source_name.as_str span.offset span.length str::substring written == then
-                    key return
-                fi
-            done
-        fi
-        std::String::new
-    }
-
-    pub fn find_callable_symbol
-        self:$IndexBuilder
-        element:$DocumentElement
-        name:$str
-    -> std::Option[ProjectionSymbol] {
-        if element.part SymbolPart::TypeName is then
-            element self.find_qualifier_name.as_str self.find_type_symbol return
-        fi
-        if element.part SymbolPart::Separator is then
-            std::Option[ProjectionSymbol]::None return
-        fi
-        if name self.lookup_function std::Option::Some(function) is then
-            std::Option[common::Location]::None
-            function.location
-            name
-            DocumentSymbolKind::Function
-            ProjectionSymbol::new std::Option::Some return
+    fn find_callable_symbol self:$IndexBuilder name:$str -> std::Option[ProjectionSymbol] {
+        if
+            name self
+                .store
+                .source_functions
+                .get_str std::Option::Some(source) is
+        then
+            source.clone
+        else
+            name.to_str
+        fi = declaration
+        if declaration.as_str self.lookup_function std::Option::Some(function) is then
+            if
+                function.origin common::FunctionOrigin::Named is
+                function.origin common::FunctionOrigin::Getter is ||
+                function.origin common::FunctionOrigin::Setter is ||
+                function.origin common::FunctionOrigin::DefaultMethod is ||
+            then
+                std::Option[common::Location]::None function.location declaration.as_str
+                DocumentSymbolKind::Function ProjectionSymbol::new std::Option::Some return
+            fi
         fi
         std::Option[ProjectionSymbol]::None
-    }
-
-    pub fn find_enum_variant_symbol
-        self:$IndexBuilder
-        variant:$semantic_body::OccurrenceVariant
-        part:$SymbolPart
-    -> std::Option[ProjectionSymbol] {
-        if part SymbolPart::TypeName is then
-            variant.enum_name.as_str self.find_type_symbol return
-        fi
-        if part SymbolPart::Separator is then
-            std::Option[ProjectionSymbol]::None return
-        fi
-        variant.variant_name variant.enum_name.as_str self.find_variant_symbol
     }
 
     fn find_variant_symbol
@@ -1514,9 +1492,9 @@ impl IndexBuilder {
         element:$DocumentElement
     -> std::Option[ProjectionSymbol] {
         element.op.value match
-            semantic_body::OccurrenceValue::FnCall(name) => name.as_str element self.find_callable_symbol
-            semantic_body::OccurrenceValue::FnPush(name) => name.as_str element self.find_callable_symbol
-            semantic_body::OccurrenceValue::PushEnumVariant(variant) => element.part variant self.find_enum_variant_symbol
+            semantic_body::OccurrenceValue::FnCall(name) => name.as_str self.find_callable_symbol
+            semantic_body::OccurrenceValue::FnPush(name) => name.as_str self.find_callable_symbol
+            semantic_body::OccurrenceValue::PushEnumVariant(variant) => variant.variant_name variant.enum_name.as_str self.find_variant_symbol
             semantic_body::OccurrenceValue::StructNew(casa_struct) => {
                 std::Option[common::Location]::None
                 casa_struct.location
@@ -1597,6 +1575,7 @@ impl IndexBuilder {
         self:$IndexBuilder
         function:$common::Function
         file:$str
+        written:$str
     -> std::String {
         if
             function.name self
@@ -1608,20 +1587,25 @@ impl IndexBuilder {
                 .store
                 .get_function
                 .unwrap = source
-            file self.store source.format_hover return
+            written file self.store source.format_hover return
         fi
-        file self.store function.format_hover
+        written file self.store function.format_hover
     }
 
-    pub fn format_type_hover self:$IndexBuilder name:$str file:$str -> std::Option[std::String] {
+    pub fn format_type_hover
+        self:$IndexBuilder
+        name:$str
+        file:$str
+        written:$str
+    -> std::Option[std::String] {
         if name self.lookup_struct std::Option::Some(casa_struct) is then
-            file self.store casa_struct.format_hover std::Option::Some return
+            written file self.store casa_struct.format_hover std::Option::Some return
         fi
         if name self.lookup_enum std::Option::Some(casa_enum) is then
-            file self.store casa_enum.format_hover std::Option::Some return
+            written file self.store casa_enum.format_hover std::Option::Some return
         fi
         if name self.lookup_trait std::Option::Some(casa_trait) is then
-            file self.store casa_trait.format_hover std::Option::Some return
+            written file self.store casa_trait.format_hover std::Option::Some return
         fi
         std::Option[std::String]::None
     }
@@ -1646,26 +1630,10 @@ impl IndexBuilder {
     }
 
     pub fn format_hover self:$IndexBuilder symbol:$DocumentElement -> std::Option[std::String] {
-        if symbol.part SymbolPart::Separator is then
-            std::Option[std::String]::None return
-        fi
         symbol
             .location
             .file
             .as_str = file
-
-        if symbol.part SymbolPart::TypeName is then
-            if
-                symbol.op.value semantic_body::OccurrenceValue::FnCall is
-                symbol.op.value semantic_body::OccurrenceValue::FnPush is ||
-            then
-                file symbol self.find_qualifier_name.as_str self.format_type_hover return
-            fi
-            if symbol.op.value semantic_body::OccurrenceValue::PushEnumVariant(variant) is then
-                file variant.enum_name.as_str self.format_type_hover return
-            fi
-            std::Option[std::String]::None return
-        fi
 
         if
             symbol.op.value semantic_body::OccurrenceValue::FnCall is
@@ -1673,7 +1641,7 @@ impl IndexBuilder {
         then
             symbol.op.get_symbol_name = name
             if name.as_str self.lookup_function std::Option::Some(function) is then
-                file function self.format_function_hover std::Option::Some
+                symbol.written.as_str file function self.format_function_hover std::Option::Some
             else
                 std::Option[std::String]::None
             fi
@@ -1697,9 +1665,12 @@ impl IndexBuilder {
 
         symbol.op.value match
             semantic_body::OccurrenceValue::StructNew(casa_struct) => {
-                file self.store casa_struct.format_hover std::Option::Some
+                symbol.written.as_str file self.store casa_struct.format_hover std::Option::Some
             }
             semantic_body::OccurrenceValue::PushEnumVariant(variant) => {
+                if symbol.written.is_empty ! then
+                    symbol.written.clone std::Option::Some return
+                fi
                 file variant.enum_name.as_str self.store.format_name_for_source = enum_name
                 f"{enum_name}::{variant.variant_name}" std::Option::Some
             }
@@ -1747,43 +1718,24 @@ impl IndexBuilder {
         self:$IndexBuilder
         symbol:$ProjectionSymbol
     -> std::Option[std::String] {
+        symbol
+            .declaration
+            .file
+            .as_str = file
         symbol.kind match
+            DocumentSymbolKind::Constant => {
+                f"const {file symbol.name.as_str self.store.format_name_for_source}" std::Option::Some
+            }
             DocumentSymbolKind::Function => {
                 if symbol.name.as_str self.lookup_function std::Option::Some(function) is then
-                    symbol
-                        .declaration
-                        .file
-                        .as_str function self.format_function_hover std::Option::Some
+                    "" file function self.format_function_hover std::Option::Some
                 else
                     std::Option[std::String]::None
                 fi
             }
             DocumentSymbolKind::Variable => std::Option[std::String]::None
-            DocumentSymbolKind::Struct => {
-                if symbol.name.as_str self.lookup_struct std::Option::Some(casa_struct) is then
-                    symbol
-                        .declaration
-                        .file
-                        .as_str self.store casa_struct.format_hover std::Option::Some
-                else
-                    std::Option[std::String]::None
-                fi
-            }
-            DocumentSymbolKind::Enum => {
-                if symbol.name.as_str self.lookup_enum std::Option::Some(casa_enum) is then
-                    symbol
-                        .declaration
-                        .file
-                        .as_str self.store casa_enum.format_hover std::Option::Some
-                else
-                    std::Option[std::String]::None
-                fi
-            }
-            DocumentSymbolKind::Trait => {
-                symbol
-                    .declaration
-                    .file
-                    .as_str symbol.name.as_str self.format_type_hover
+            DocumentSymbolKind::Struct | DocumentSymbolKind::Enum | DocumentSymbolKind::Trait => {
+                "" file symbol.name.as_str self.format_type_hover
             }
             DocumentSymbolKind::EnumVariant => {
                 if symbol self.find_enum_name_for_variant std::Option::Some(enum_name) is then
@@ -1796,76 +1748,6 @@ impl IndexBuilder {
                     std::Option[std::String]::None
                 fi
             }
-        end
-    }
-
-    pub fn find_type_definition self:$IndexBuilder name:$str -> std::Option[common::Location] {
-        if name self.lookup_struct std::Option::Some(casa_struct) is then
-            casa_struct.location.clone std::Option::Some return
-        fi
-        if name self.lookup_enum std::Option::Some(casa_enum) is then
-            casa_enum.location.clone std::Option::Some return
-        fi
-        if name self.lookup_trait std::Option::Some(casa_trait) is then
-            casa_trait.location.clone std::Option::Some return
-        fi
-        std::Option[common::Location]::None
-    }
-
-    pub fn find_callable_definition
-        self:$IndexBuilder
-        symbol:$DocumentElement
-    -> std::Option[common::Location] {
-        if symbol.part SymbolPart::TypeName is then
-            symbol self.find_qualifier_name.as_str self.find_type_definition return
-        fi
-        if
-            symbol
-                .op
-                .get_symbol_name
-                .as_str self.lookup_function std::Option::Some(function) is
-        then
-            function.location.clone std::Option::Some return
-        fi
-        std::Option[common::Location]::None
-    }
-
-    pub fn find_enum_definition
-        self:$IndexBuilder
-        symbol:$DocumentElement
-        variant:$semantic_body::OccurrenceVariant
-    -> std::Option[common::Location] {
-        variant.enum_name.as_str self.lookup_enum = enum_result
-        if enum_result std::Option::Some(casa_enum) is then
-            if symbol.part SymbolPart::TypeName is ! then
-                variant.variant_name casa_enum.variant_locations.get = variant_location
-                if variant_location std::Option::Some(location) is then
-                    location.clone std::Option::Some return
-                fi
-            fi
-            casa_enum.location.clone std::Option::Some return
-        fi
-        std::Option[common::Location]::None
-    }
-
-    pub fn find_definition
-        self:$IndexBuilder
-        symbol:$DocumentElement
-    -> std::Option[common::Location] {
-        if symbol.part SymbolPart::Separator is then
-            std::Option[common::Location]::None return
-        fi
-        symbol.op.value match
-            semantic_body::OccurrenceValue::FnCall(_) => symbol self.find_callable_definition
-            semantic_body::OccurrenceValue::FnPush(_) => symbol self.find_callable_definition
-            semantic_body::OccurrenceValue::PushVar(_) => symbol.op self.find_binding_definition
-            semantic_body::OccurrenceValue::PushCapture(_) => symbol.op self.find_binding_definition
-            semantic_body::OccurrenceValue::AssignVar(_) => symbol.op self.find_binding_definition
-            semantic_body::OccurrenceValue::AssignInc(_) => symbol.op self.find_binding_definition
-            semantic_body::OccurrenceValue::AssignDec(_) => symbol.op self.find_binding_definition
-            semantic_body::OccurrenceValue::StructNew(casa_struct) => casa_struct.location.clone std::Option::Some
-            semantic_body::OccurrenceValue::PushEnumVariant(variant) => variant symbol self.find_enum_definition
-            _ => std::Option[common::Location]::None
         end
     }
 
@@ -1952,7 +1834,7 @@ struct Occurrence derives std::Clone {
 
 struct CompletionScope derives std::Clone {
     location: DocumentLocation
-    items:    std::List[CompletionCandidate]
+    items:    std::Shared[std::List[CompletionCandidate]]
 }
 
 pub struct EditorIndex derives std::Clone {
@@ -2029,36 +1911,25 @@ impl ProjectionSymbol {
 }
 
 impl IndexBuilder {
-    fn project_operation
-        self:$IndexBuilder
-        op:$ProjectionOperation
-        part:SymbolPart
-        index:mut$EditorIndex
-    {
+    fn project_operation self:$IndexBuilder op:$ProjectionOperation index:mut$EditorIndex {
         if
             op
                 .location
                 .file
                 .as_str self.sources.get std::Option::Some(source) is
         then
-            part op source.as_str get_symbol_location = location
+            op source.as_str operation_name = written = location
             if 0 location.span.length == then
                 return
             fi
-            location.clone part op DocumentElement = element
+            location.clone written op DocumentElement = element
             std::Option[DocumentSymbol]::None = symbol
+            std::Option[DocumentLocation]::None = definition
             if element self.find_symbol_identity std::Option::Some(identity) is then
+                identity.declaration DocumentLocation::from_source = definition
                 identity.project std::Option::Some = symbol
             fi
-            std::Option[DocumentLocation]::None = definition
-            if element self.find_definition std::Option::Some(target) is then
-                target DocumentLocation::from_source = definition
-            fi
             element self.format_hover = hover
-            # A checked trait call keeps no trait name. Its written type reference answers instead.
-            if part SymbolPart::TypeName is symbol.is_none && definition.is_none && hover.is_none && then
-                return
-            fi
             false = declaration
             if symbol.clone std::Option::Some(identity) is then
                 if identity.kind DocumentSymbolKind::Variable == then
@@ -2098,19 +1969,7 @@ impl IndexBuilder {
                 QueryReason::MissingSemanticFact op.location self.locate CoverageRegion index.unavailable.push
                 continue
             fi
-            if
-                op
-                    .location
-                    .file
-                    .as_str self.sources.get std::Option::Some(source) is
-            then
-                if op source.as_str is_qualified_operation then
-                    index SymbolPart::TypeName op self.project_operation
-                    index SymbolPart::MemberName op self.project_operation
-                else
-                    index SymbolPart::Whole op self.project_operation
-                fi
-            fi
+            index op self.project_operation
         done
     }
 
@@ -2177,23 +2036,6 @@ impl IndexBuilder {
                 f"{parameter.name}: {parameter_type}" std::Option::Some location self.locate
                 Occurrence index.occurrences.push
             fi
-        done
-    }
-
-    fn has_source_declaration self:$IndexBuilder function:$common::Function -> bool {
-        function.location declaration_key self.declarations.has
-    }
-
-    fn collect_source_declarations self:mut$IndexBuilder tokens:$std::List[common::Token] {
-        false = after_fn
-        for token in tokens.iter do
-            if token.kind common::TokenKind::Newline == token.kind common::TokenKind::Comment == || then
-                continue
-            fi
-            if after_fn token.kind common::TokenKind::Identifier == && then
-                token.location declaration_key self.declarations.add
-            fi
-            token.kind common::TokenKind::Keyword == token.value "fn" == && = after_fn
         done
     }
 
@@ -2275,7 +2117,9 @@ impl IndexBuilder {
             if function.location.has_source ! then
                 continue
             fi
-            if function self.has_source_declaration then
+            if
+                function.origin common::FunctionOrigin::Named is function.origin common::FunctionOrigin::Getter is ||
+            then
                 index std::Option[common::Location]::None function.location function.name.as_str
                 DocumentSymbolKind::Function ProjectionSymbol::new self.project_declaration
             fi
@@ -2325,46 +2169,92 @@ impl IndexBuilder {
             fi
             index std::Option[common::Location]::None entry.second.location entry.first.as_str
             DocumentSymbolKind::Trait ProjectionSymbol::new self.project_declaration
+            for
+                method in entry
+                    .second
+                    .methods
+                    .iter
+            do
+                if method.default_function std::Option::Some(default_function) is then
+                    index std::Option[common::Location]::None method.location default_function.as_str
+                    DocumentSymbolKind::Function ProjectionSymbol::new self.project_declaration
+                fi
+            done
         done
     }
 
-    # Written type names that resolve to a struct, enum, or trait answer definition and
-    # references. They omit hover text, which would copy the declaration's hover to
-    # every use. Variant names in patterns also answer hover with the short
-    # `Enum::Variant` text of a variant expression. Body occurrences come first, so
-    # they keep any position both claim.
-    fn project_type_references
+    # A constant expression becomes a literal, and a trait call can lose
+    # both the receiver and the trait. Project their written segments first.
+    fn project_source_references
         self:$IndexBuilder
         index:mut$EditorIndex
         imported_files:$std::Set[std::String]
     {
         for
-            reference in self
+            entry in self
                 .store
-                .type_references
+                .constants
                 .iter
         do
-            if reference.location.file imported_files.has then
-                continue
+            if
+                entry
+                    .second
+                    .location
+                    .file imported_files.has !
+            then
+                index std::Option[common::Location]::None entry.second.location entry.first.as_str
+                DocumentSymbolKind::Constant ProjectionSymbol::new self.project_declaration
             fi
-            std::Option[std::String]::None = hover
-            if reference.variant std::Option::Some(variant) is then
-                variant reference.name.as_str self.find_variant_symbol
+        done
+        for
+            reference in self
+                .store
+                .source_references
+                .iter
+        do
+            if
+                reference.location.file imported_files.has
                 reference
                     .location
                     .file
-                    .as_str reference.name.as_str self.store.format_name_for_source = enum_name
-                f"{enum_name}::{variant}" std::Option::Some = hover
-            else
-                reference.name.as_str self.find_type_symbol
-            fi = symbol
+                    .as_str reference.name.as_str self.store.is_private_from ||
+            then
+                continue
+            fi
+            std::Option[std::String]::None = hover
+            reference.kind match
+                common::ReferenceKind::Type => reference.name.as_str self.find_type_symbol
+                common::ReferenceKind::Qualifier(written) => {
+                    written.as_str reference
+                        .location
+                        .file
+                        .as_str reference.name.as_str self.format_type_hover = hover
+                    reference.name.as_str self.find_type_symbol
+                }
+                common::ReferenceKind::Variant(variant written) => {
+                    written.clone std::Option::Some = hover
+                    variant reference.name.as_str self.find_variant_symbol
+                }
+                common::ReferenceKind::Constant(written) => {
+                    if
+                        reference.name self
+                            .store
+                            .constants
+                            .get std::Option::Some(constant) is
+                    then
+                        f"const {written}" std::Option::Some = hover
+                        std::Option[common::Location]::None constant.location reference.name.as_str
+                        DocumentSymbolKind::Constant ProjectionSymbol::new std::Option::Some
+                    else
+                        std::Option[ProjectionSymbol]::None
+                    fi
+                }
+            end = symbol
             if symbol std::Option::Some(identity) is then
                 reference.location.span = span
                 span.length span.offset false identity.project std::Option::Some
                 identity.declaration DocumentLocation::from_source
-                hover
-                reference.location self.locate
-                Occurrence index.occurrences.push
+                hover reference.location self.locate Occurrence index.occurrences.push
             fi
         done
     }
@@ -2379,10 +2269,12 @@ impl IndexBuilder {
             .clone = self.source
         self.source.length 1 + 0 file.clone DocumentLocation = file_range
         file_range.clone index.files.push
-        "" 1 1 common::SourcePosition self.find_completion_candidates file_range
+        # Member visibility and source aliases belong to this file.
+        std::Map[std::String std::List[CompletionCandidate]]::new = self.receiver_methods
+        std::Map[std::String std::Shared[std::List[CompletionCandidate]]]::new = self.qualified
+        self.collect_scope_candidates std::Shared::new file_range
         CompletionScope index.completions.push
         self.file_path.as_str self.source.as_str lexer::lex_source.into_parts = lexical_diagnostics = lexical_tokens
-        lexical_tokens self.collect_source_declarations
         self.find_semantic_tokens index.tokens.append
         for token in lexical_tokens.iter do
             index token self.project_lexical_token
@@ -2409,8 +2301,8 @@ impl IndexBuilder {
                 index file self.project_file
             fi
         done
+        imports.files index self.project_source_references
         imports.types imports.functions index self.project_facts
-        imports.files index self.project_type_references
         imports.bindings index self.project_bindings
         imports.index index.append_copy
         # Move the retained text and index. The temporary compiler maps are destroyed here.
@@ -2588,19 +2480,28 @@ impl EditorIndex {
         if trigger "." == trigger ":" == || then
             for scope in self.triggers.iter do
                 if offset file scope.location.contains then
-                    scope.items.clone = items
+                    scope
+                        .items
+                        .get
+                        .clone = items
                     break
                 fi
             done
         else
             for scope in self.completions.iter do
                 if offset file scope.location.contains then
-                    scope.items.clone items.append
+                    scope
+                        .items
+                        .get
+                        .clone items.append
                 fi
             done
             for scope in self.scopes.iter do
                 if offset file scope.location.contains then
-                    scope.items.clone items.append
+                    scope
+                        .items
+                        .get
+                        .clone items.append
                 fi
             done
         fi
@@ -2895,13 +2796,13 @@ impl CompletionCandidate {
             CompletionCandidate::Variable(variable _) => variable.name.clone
             CompletionCandidate::Keyword(keyword) => keyword.format_source.to_str
             CompletionCandidate::Intrinsic(intrinsic) => intrinsic.format_source.to_str
-            CompletionCandidate::Struct(declaration _) => declaration.name.clone
+            CompletionCandidate::Struct(name _) => name.clone
+            CompletionCandidate::Constant(name) => name.clone
+            CompletionCandidate::Trait(name) => name.clone
+            CompletionCandidate::Namespace(name) => name.clone
             CompletionCandidate::Enum(name) => name.clone
             CompletionCandidate::EnumVariant(name) => name.clone
-            CompletionCandidate::Method(name) => name.as_str "::" str::split
-                .unwrap
-                .pop
-                .unwrap
+            CompletionCandidate::Method(name) => name.clone
         end
     }
 }
@@ -3022,16 +2923,6 @@ impl IndexBuilder {
         std::Option[ProjectionSymbol]::None
     }
 
-    fn find_binding_definition
-        self:$IndexBuilder
-        operation:$ProjectionOperation
-    -> std::Option[common::Location] {
-        if operation.identity self.bindings.find_reference std::Option::Some(binding) is then
-            binding.declaration.clone std::Option::Some return
-        fi
-        std::Option[common::Location]::None
-    }
-
     fn find_variable_type self:$IndexBuilder name:$str offset:u64 -> std::Option[common::Type] {
         if self.file_path.as_str self.visible_bindings.get_str std::Option::Some(names) is then
             if name names.get_str std::Option::Some(indexes) is then
@@ -3108,7 +2999,7 @@ impl IndexBuilder {
             limit start - start file.clone DocumentLocation = visibility
             std::List[CompletionCandidate]::new = items
             type_name.clone binding.typ.clone binding.name.clone common::StorageOrigin::Source common::Variable CompletionCandidate::Variable items.push
-            items visibility CompletionScope index.scopes.push
+            items std::Shared::new visibility CompletionScope index.scopes.push
         done
     }
 }

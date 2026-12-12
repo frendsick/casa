@@ -305,14 +305,28 @@ pub fn empty_location -> Location {
     0 0 Span false std::String::new LocationFile std::Shared::new Location
 }
 
-# A type name written in source and the store key it resolved to. The location
-# covers the name only, as `Point` in `mut$shapes::Point`. In a qualified enum
-# variant pattern, `variant` names the variant and the location covers it, as
-# `Plain` in `Kind::Plain`.
-pub struct TypeReference derives std::Clone {
+# The declaration selected by a written segment. The location covers the
+# segment alone, as in Point in mut$shapes::Point. Qualifiers retain their
+# written route for hover even after method dispatch or specialization.
+pub struct SourceReference derives std::Clone {
     pub location: Location
     pub name:     std::String
-    pub variant:  std::Option[std::String]
+    pub kind:     ReferenceKind
+}
+
+pub enum ReferenceKind derives std::Clone {
+    Type
+    Qualifier(std::String)
+    Variant(std::String std::String)
+    Constant(std::String)
+}
+
+impl SourceReference {
+    pub fn constant location:$Location name:$str spelling:$str -> SourceReference {
+        spelling path_name_spans.name copy = span
+        spelling.to_str ReferenceKind::Constant name.to_str
+        span.length location.span.offset span.offset + location.with_span SourceReference
+    }
 }
 
 # Relative spans of the final path name and its optional preceding segment.
@@ -1187,6 +1201,7 @@ pub struct CasaTrait derives std::Clone {
 # For non-generic bounds
 # like `K: Hashable` the type_args list is empty.
 pub struct TraitBound derives std::Clone {
+    pub parameter: std::Option[std::String]
     pub name:      std::String
     pub type_args: std::List[Type]
 }
@@ -1201,6 +1216,10 @@ pub struct TraitImpl derives std::Clone {
 }
 
 impl TraitBound {
+    pub fn new name:std::String arguments:std::List[Type] -> TraitBound {
+        arguments name std::Option[std::String]::None TraitBound
+    }
+
     pub fn to_str self:$TraitBound -> std::String {
         self.type_args = type_args: $std::List[Type]
         if 0 type_args.length == then
@@ -1215,6 +1234,9 @@ impl TraitBound {
     }
 
     pub fn to_type self:$TraitBound -> Type {
+        if self.parameter std::Option::Some(variable) is then
+            variable.clone Type::TypeVar return
+        fi
         std::List[Type]::new = type_arguments
         for argument in self.type_args.iter do
             argument.clone type_arguments.push
@@ -1223,7 +1245,7 @@ impl TraitBound {
     }
 
     pub fn matches self:$TraitBound b:$TraitBound -> bool {
-        if self.name b.name != then
+        if self.name b.name != self.parameter.is_some b.parameter.is_some != || then
             false return
         fi
         self.type_args = args_a: $std::List[Type]
@@ -1260,7 +1282,15 @@ pub enum FunctionOrigin derives std::Clone {
     Setter
 }
 
+# A source member has the same receiver and local name even when its callable
+# key includes a trait or specialization.
+pub struct MemberName derives std::Clone {
+    pub receiver: std::String
+    pub name:     std::String
+}
+
 pub struct Function derives std::Clone {
+    pub member:           std::Option[MemberName]
     pub origin:           FunctionOrigin
     pub borrow_sources:   std::Option[std::String]
     pub name:             std::String
@@ -1301,7 +1331,7 @@ impl Function {
 
     pub fn with_stack_effect name:std::String location:Location effect:StackEffect -> Function {
         std::Option[u64]::None std::List[std::String]::new std::Option[std::String]::None false false false
-        std::List[std::String]::new std::List[Variable]::new std::List[Variable]::new effect true location name std::Option[std::String]::None FunctionOrigin::Named Function
+        std::List[std::String]::new std::List[Variable]::new std::List[Variable]::new effect true location name std::Option[std::String]::None FunctionOrigin::Named std::Option[MemberName]::None Function
     }
 }
 
@@ -1945,9 +1975,7 @@ impl Type {
             Type::Generic(generic) => {
                 generic.base = base: $std::String
                 if 0 generic.params.length == then
-                    if base substitution.get std::Option::Some(bound) is then
-                        bound.clone return
-                    fi
+                    # A resolved nominal type can share its key with a type parameter.
                     self.clone return
                 fi
                 std::List[Type]::new = new_params
@@ -2220,9 +2248,6 @@ pub fn canonicalize_type_var typ:$Type type_vars:$std::Set[std::String] -> Type 
         }
         Type::Generic(generic) => {
             if 0 generic.params.length == then
-                if generic.base type_vars.has then
-                    generic.base.clone Type::TypeVar return
-                fi
                 typ.clone return
             fi
             std::List[Type]::new = new_params
@@ -3082,37 +3107,72 @@ pub struct SymbolStore derives std::Clone {
     pub module_private_symbols: std::Set[std::String]
     pub root_names:             std::Map[std::String std::String]
     source_names:               std::Map[std::String FileSourceNames]
-    module_bindings:            std::Map[std::String std::Map[std::String SourceBinding]]
-    module_stems:               std::Map[std::String std::String]
+    pub module_bindings:        ModuleBindings
+    declaration_origins:        std::Map[std::String DeclarationOrigin]
     # Editor facts. Backend stores drop them.
-    pub type_references:        std::List[TypeReference]
+    pub source_references:      std::List[SourceReference]
 }
 
-pub struct SourceBinding derives std::Clone {
-    pub identity:  std::String
-    pub is_module: bool
+# Module bindings use the canonical source path. Only declaration bindings
+# have a key in the semantic store.
+pub enum SourceBinding derives std::Clone std::Eq {
+    Declaration(std::String)
+    Module(std::String)
 }
 
-# Reverse source spellings for one file. The first recorded spelling wins.
+pub enum UnresolvedReason derives std::Copy std::Eq {
+    MissingBinding
+    MissingDeclaration
+    ModuleOnly
+    TypeParameter
+}
+
+pub enum NameResolution {
+    Resolved(std::String)
+    Unresolved(std::String UnresolvedReason)
+}
+
+# Module scopes are immutable once their headers have been collected. A
+# resolver can share them while building another module or a constant scope.
+pub struct ModuleBindings derives std::Clone {
+    scopes: std::Map[std::String std::Shared[std::Map[std::String SourceBinding]]]
+}
+
+impl ModuleBindings {
+    pub fn new -> ModuleBindings {
+        std::Map[std::String std::Shared[std::Map[std::String SourceBinding]]]::new ModuleBindings
+    }
+
+    pub fn get_scope
+        self:$ModuleBindings
+        file:$str
+    -> std::Option[$std::Map[std::String SourceBinding]] {
+        if file self.scopes.get_str std::Option::Some(scope) is then
+            scope.get std::Option::Some return
+        fi
+        std::Option[$std::Map[std::String SourceBinding]]::None
+    }
+}
+
+struct DeclarationOrigin derives std::Clone {
+    file: std::String
+    name: std::String
+}
+
+# Reverse source spellings for one file. The first recorded alias wins when
+# formatting an inferred type without a written occurrence.
 struct FileSourceNames derives std::Clone {
     names:   std::Map[std::String std::String]
-    modules: std::List[ModuleSourceName]
-}
-
-struct ModuleSourceName derives std::Clone {
-    prefix: std::String
-    alias:  std::String
+    modules: std::Map[std::String std::String]
 }
 
 impl FileSourceNames {
-    # Store keys spell type arguments inline, as in `__casa_0__Box[__casa_1__Item]::get`.
-    # Each qualified path takes this file's spelling. A path without one names its
-    # declaring module by file stem, as in `inner::Thing`, through `stems`.
-    # An `@unbound` path was written as an internal key, so it stays as written.
+    # Store keys can include nested type arguments and multiple qualified
+    # declarations. Format each identifier through its exact origin.
     fn format_key
         self:$FileSourceNames
         key:$str
-        stems:$std::Map[std::String std::String]
+        origins:$std::Map[std::String DeclarationOrigin]
     -> std::String {
         std::String::new = builder
         0 = start: u64
@@ -3120,35 +3180,42 @@ impl FileSourceNames {
         while index key.length <= do
             if index key.length < then
                 index key.at.unwrap = character
-                character.is_alpha character.is_digit || '_' character == || = in_path
-                if ':' character == then
-                    if index 1 + key.at std::Option::Some(next) is then
-                        ':' next == = in_path
-                    fi
-                    if 0 index < then
-                        ':' index 1 - key.at.unwrap == in_path || = in_path
-                    fi
-                fi
-                if in_path then
+                # Use the lexer boundary for punctuation inside identifiers.
+                # A root collision key can also start with the delimiter '#'.
+                if character is_delimiter_char ! character.is_space ! && '#' character == || then
                     1 += index
                     continue
                 fi
             fi
             if start index < then
-                key start index start - str::substring = path
-                false = unbound
-                if index key.length < then
-                    if '@' index key.at.unwrap == then
-                        key index key.length index - str::substring.as_str "@unbound" str::starts_with = unbound
+                key start index start - str::substring = name
+                if name.as_str parse_borrow_prefix std::Option::Some(access) is then
+                    access.sigil builder.append
+                    access.sigil.length = length
+                    name.as_str length name.length length - str::substring = name
+                elif name.as_str "&" str::starts_with then
+                    "&" builder.append
+                    name.as_str 1 name.length 1 - str::substring = name
+                fi
+                false = member
+                if 2 start <= index key.length == && then
+                    key start 2 - 2 str::substring.as_str "::" == = member
+                fi
+                if member then
+                    name builder.append_string
+                elif name.as_str self.names.get_str std::Option::Some(local) is then
+                    local.as_str builder.append
+                elif name.as_str origins.get_str std::Option::Some(origin) is then
+                    if origin.file self.modules.get std::Option::Some(alias) is then
+                        alias.as_str builder.append
+                    else
+                        origin.file.as_str module_stem builder.append_string
                     fi
+                    "::" builder.append
+                    origin.name.as_str builder.append
+                else
+                    name builder.append_string
                 fi
-                if unbound then
-                    path builder.append_string
-                    8 += index
-                    index = start
-                    continue
-                fi
-                stems path.as_str self.format_path builder.append_string
             fi
             if index key.length < then
                 key index 1 str::substring builder.append_string
@@ -3157,37 +3224,6 @@ impl FileSourceNames {
             index = start
         done
         builder
-    }
-
-    fn format_path
-        self:$FileSourceNames
-        path:$str
-        stems:$std::Map[std::String std::String]
-    -> std::String {
-        if path self.names.get_str std::Option::Some(source) is then
-            source.clone return
-        fi
-        if path "::" str::find std::Option::Some(head_length) is then
-            # A leading separator has no head to rename.
-            path 0 head_length str::substring = head
-            if 0 head_length < head.as_str self.names.get_str std::Option::Some(source) is && then
-                path head_length path.length head_length - str::substring = rest
-                f"{source}{rest}" return
-            fi
-        fi
-        for module in self.modules.iter do
-            if path module.prefix.as_str str::starts_with then
-                path module.prefix.length path.length module.prefix.length - str::substring = suffix
-                f"{module.alias}::{suffix}" return
-            fi
-        done
-        for stem in stems.iter do
-            if path stem.first.as_str str::starts_with then
-                path stem.first.length path.length stem.first.length - str::substring = suffix
-                f"{stem.second}::{suffix}" return
-            fi
-        done
-        path.to_str
     }
 }
 
@@ -3251,7 +3287,7 @@ impl TraitImplCandidates: std::Iterable[$TraitImpl] {
 impl SymbolStore {
     # Keep the existing store type for shared layout queries. Move required
     # records into fresh maps so unused entries and their bucket storage die here.
-    # Source names and module stems stay for target diagnostics.
+    # Source names and declaration origins stay for target diagnostics.
     # A separate backend store becomes useful if its declaration shapes diverge.
     pub fn into_backend_store
         self:SymbolStore
@@ -3259,12 +3295,12 @@ impl SymbolStore {
         aggregates:$std::Set[std::String]
     -> SymbolStore {
         self match
-            SymbolStore { functions: functions generated_recipes: recipes variables: variables structs: structs enums: enums root_names: root_names source_names: source_names module_stems: module_stems } => {
+            SymbolStore { functions: functions generated_recipes: recipes variables: variables structs: structs enums: enums root_names: root_names source_names: source_names declaration_origins: origins } => {
                 SymbolStore::empty = store
                 variables = store.variables
                 root_names = store.root_names
                 source_names = store.source_names
-                module_stems = store.module_stems
+                origins = store.declaration_origins
                 for name in reachable.iter do
                     if name.as_str functions.remove_str std::Option::Some(function) is then
                         function name.clone store.functions.set
@@ -3293,33 +3329,11 @@ impl SymbolStore {
         end
     }
 
-    pub fn resolve_name self:$SymbolStore name:$str file:$str -> std::String {
-        if file self.module_bindings.get_str std::Option::Some(names) is then
-            if names name resolve_source_name std::Option::Some(resolved) is then
-                resolved return
-            fi
+    pub fn resolve_name self:$SymbolStore name:$str file:$str -> NameResolution {
+        if file self.module_bindings.get_scope std::Option::Some(names) is then
+            self.module_bindings names name resolve_source_name return
         fi
-        if name "__casa_" str::contains ! then
-            name.to_str return
-        fi
-        name source_reference_head = head
-        if head self.root_names.has then
-            f"{name}@unbound" return
-        fi
-        for entry in self.source_names.iter do
-            for
-                module in entry
-                    .second
-                    .modules
-                    .iter
-            do
-                if head.as_str module.prefix.as_str str::starts_with then
-                    # No source binding exists. Preserve sigils, but never accept an internal key.
-                    f"{name}@unbound" return
-                fi
-            done
-        done
-        name.to_str
+        UnresolvedReason::MissingBinding name.to_str NameResolution::Unresolved
     }
 
     pub fn record_source_names
@@ -3327,34 +3341,43 @@ impl SymbolStore {
         names:$std::Map[std::String SourceBinding]
         file:$str
     {
-        names.clone file.to_str self.module_bindings.set
-        if file self.source_names.has_str ! then
-            std::List[ModuleSourceName]::new std::Map[std::String std::String]::new FileSourceNames
-            file.to_str self.source_names.set
-        fi
-        file self
-            .source_names
-            .get_mut_str
-            .unwrap = recorded
+        names.clone std::Shared::new file.to_str self
+            .module_bindings
+            .scopes
+            .set
+        std::Map[std::String std::String]::new std::Map[std::String std::String]::new FileSourceNames = recorded
         for pair in names.iter do
-            if pair.second.is_module then
-                pair.first.clone pair
-                    .second
-                    .identity
-                    .clone ModuleSourceName recorded.modules.push
-            fi
-            if
-                pair
-                    .second
-                    .identity
-                    .as_str recorded.names.has_str !
-            then
-                pair.first.clone pair
-                    .second
-                    .identity
-                    .clone recorded.names.set
-            fi
+            pair.second match
+                SourceBinding::Module(path) => {
+                    if path recorded.modules.has ! then
+                        pair.first.clone path.clone recorded.modules.set
+                    fi
+                }
+                SourceBinding::Declaration(key) => {
+                    pair.first.clone key.clone recorded.names.set
+                    if key self.declaration_origins.has ! then
+                        pair.first.clone file.to_str DeclarationOrigin key.clone self.declaration_origins.set
+                    fi
+                }
+            end
         done
+        recorded file.to_str self.source_names.set
+    }
+
+    # Keep the existing backend spelling whenever it is available. The root
+    # may also declare an imported storage key or the built-in array name.
+    pub fn root_declaration_key self:mut$SymbolStore name:$str -> std::String {
+        if name self.declaration_origins.has_str name ARRAY_TYPE == || then
+            # A delimiter cannot occur inside a source identifier.
+            f"#{name}" = key
+            name.to_str key.clone self.root_names.set
+            key return
+        fi
+        name.to_str
+    }
+
+    pub fn has_declaration_key self:$SymbolStore key:$str -> bool {
+        key self.declaration_origins.has_str
     }
 
     pub fn find_imported_namespace_replacement
@@ -3365,17 +3388,19 @@ impl SymbolStore {
         if name "::" str::contains ! then
             std::Option[std::String]::None return
         fi
-        if file self.module_bindings.get_str std::Option::Some(names) is else
+        if file self.module_bindings.get_scope std::Option::Some(names) is else
             std::Option[std::String]::None return
         fi
         std::Option[std::String]::None = replacement
         std::String::new = matched_identity
         for pair in names.iter do
-            if pair.second.is_module ! then
+            if pair.second SourceBinding::Module is ! then
                 continue
             fi
             f"{pair.first}::{name}" = candidate
-            if names candidate.as_str resolve_source_name std::Option::Some(resolved) is else
+            if
+                self.module_bindings names candidate.as_str resolve_source_name NameResolution::Resolved(resolved) is
+            else
                 continue
             fi
             if resolved.as_str self.get_function.is_none then
@@ -3397,13 +3422,7 @@ impl SymbolStore {
         source.root_names.clone = self.root_names
         source.source_names.clone = self.source_names
         source.module_bindings.clone = self.module_bindings
-        source.module_stems.clone = self.module_stems
-    }
-
-    # Two modules with the same file stem share a spelling in diagnostics.
-    # Revisit if such modules appear together in one message.
-    pub fn record_module_stem self:mut$SymbolStore prefix:$str path:$str {
-        path module_stem prefix.to_str self.module_stems.set
+        source.declaration_origins.clone = self.declaration_origins
     }
 
     # typeof keeps imported module identities. Restore only root names
@@ -3413,8 +3432,8 @@ impl SymbolStore {
         if self.root_names.is_empty then
             name return
         fi
-        std::List[ModuleSourceName]::new self.root_names.clone FileSourceNames = root
-        std::Map[std::String std::String]::new name.as_str root.format_key
+        std::Map[std::String std::String]::new self.root_names.clone FileSourceNames = root
+        std::Map[std::String DeclarationOrigin]::new name.as_str root.format_key
     }
 
     pub fn format_name_for_source self:$SymbolStore name:$str file:$str -> std::String {
@@ -3431,7 +3450,7 @@ impl SymbolStore {
 
     fn format_source_key self:$SymbolStore name:$str file:$str -> std::String {
         file self.source_names.get_str match
-            std::Option::Some(recorded) => self.module_stems name recorded.format_key
+            std::Option::Some(recorded) => self.declaration_origins name recorded.format_key
             std::Option::None => name.to_str
         end
     }
@@ -3456,18 +3475,38 @@ impl SymbolStore {
     }
 
     pub fn format_type_for_source self:$SymbolStore typ:$Type file:$str -> std::String {
+        "" file typ self.format_type_via_alias
+    }
+
+    fn format_type_name self:$SymbolStore name:$str file:$str alias:$str -> std::String {
+        if alias.is_empty ! file self.module_bindings.get_scope std::Option::Some(scope) is && then
+            if
+                alias scope.get_str std::Option::Some(SourceBinding::Module(path)) is
+                name self.declaration_origins.get_str std::Option::Some(origin) is &&
+            then
+                if origin.file path == then
+                    f"{alias}::{origin.name}" return
+                fi
+            fi
+        fi
+        file name self.format_name_for_source
+    }
+
+    # Use the written alias for types from that module. Types from other
+    # modules keep the caller's own source names.
+    pub fn format_type_via_alias self:$SymbolStore typ:$Type file:$str alias:$str -> std::String {
         typ match
             Type::Borrow(access target) => {
-                f"{access.sigil}{file target.get self.format_type_for_source}"
+                f"{access.sigil}{alias file target.get self.format_type_via_alias}"
             }
             Type::Generic(generic) => {
-                file generic.base.as_str self.format_name_for_source = base
+                alias file generic.base.as_str self.format_type_name = base
                 if 0 generic.params.length == then
                     base return
                 fi
                 std::List[std::String]::new = parameters
                 for parameter in generic.params.iter do
-                    file parameter self.format_type_for_source parameters.push
+                    alias file parameter self.format_type_via_alias parameters.push
                 done
                 " " parameters.join_strings = parameter_names
                 f"{base}[{parameter_names}]"
@@ -3481,7 +3520,7 @@ impl SymbolStore {
                 if 0 function.parameters.length != then
                     std::List[std::String]::new = parameters
                     for parameter in function.parameters.iter do
-                        file parameter self.format_type_for_source parameters.push
+                        alias file parameter self.format_type_via_alias parameters.push
                     done
                     " " parameters.join_strings builder.append_string
                 fi
@@ -3492,7 +3531,7 @@ impl SymbolStore {
                     "->" builder.append
                     for return_type in function.return_types.iter do
                         " " builder.append
-                        file return_type self.format_type_for_source builder.append_string
+                        alias file return_type self.format_type_via_alias builder.append_string
                     done
                 fi
                 "]" builder.append
@@ -3672,9 +3711,9 @@ impl SymbolStore {
 
 impl SymbolStore {
     fn empty -> SymbolStore {
-        std::List[TypeReference]::new
-        std::Map[std::String std::String]::new
-        std::Map[std::String std::Map[std::String SourceBinding]]::new
+        std::List[SourceReference]::new
+        std::Map[std::String DeclarationOrigin]::new
+        ModuleBindings::new
         std::Map[std::String FileSourceNames]::new
         std::Map[std::String std::String]::new
         std::Set[std::String]::new
@@ -4504,54 +4543,46 @@ pub fn find_drop_function_name typ:$Type store:$SymbolStore -> std::Option[std::
     std::Option[std::String]::None
 }
 
+# Resolve the head once, then retain any associated-item suffix for dispatch.
+# An alias can select a declaration in its own module, never another import.
 pub fn resolve_source_name
     value:$str
     names:$std::Map[std::String SourceBinding]
--> std::Option[std::String] {
-    "".to_str = sigil
-    value.to_str = identifier
-    if value "mut$" str::starts_with then
-        "mut$".to_str = sigil
-        value 4 value.length 4 - str::substring = identifier
-    elif value "$" str::starts_with value "&" str::starts_with || then
-        value 0 1 str::substring = sigil
-        value 1 value.length 1 - str::substring = identifier
-    fi
-    std::Option[SourceBinding]::None = replacement_opt
-    0 = matched_length: u64
-    if identifier.as_str names.get_str std::Option::Some(replacement) is then
-        replacement.clone std::Option::Some = replacement_opt
-        identifier.length = matched_length
-    else
-        0 = scan: u64
-        while scan 1 + identifier.length < do
-            if
-                ':' scan identifier.at.unwrap ==
-                ':' scan 1 + identifier.at.unwrap == && !
-            then
-                1 += scan
-                continue
-            fi
-            identifier.as_str 0 scan str::substring = candidate
-            if candidate.as_str names.get_str std::Option::Some(replacement) is then
-                replacement.clone std::Option::Some = replacement_opt
-                scan = matched_length
-            fi
-            2 += scan
-        done
-    fi
-    if replacement_opt std::Option::Some(replacement) is then
-        identifier.as_str matched_length identifier.length matched_length - str::substring = suffix
-        if
-            replacement.is_module
-            suffix.as_str "::" str::starts_with &&
-        then
-            suffix.as_str 2 suffix.length 2 - str::substring = suffix
+    modules:$ModuleBindings
+-> NameResolution {
+    value source_reference_head = head
+    if head names.get std::Option::Some(binding) is else
+        if head.as_str parse_builtin.is_some head.as_str ARRAY_TYPE == || then
+            value.to_str NameResolution::Resolved return
         fi
-        f"{sigil}{replacement.identity}{suffix}" std::Option::Some
-    else
-        std::Option[std::String]::None
+        UnresolvedReason::MissingBinding value.to_str NameResolution::Unresolved return
     fi
+    value.length value "::" str::find.unwrap_or = stop
+    value 0 stop head.length - str::substring = sigil
+    binding match
+        SourceBinding::Declaration(key) => key.clone
+        SourceBinding::Module(path) => {
+            if stop value.length == then
+                if head.as_str parse_builtin.is_some head.as_str ARRAY_TYPE == || then
+                    value.to_str NameResolution::Resolved return
+                fi
+                UnresolvedReason::ModuleOnly value.to_str NameResolution::Unresolved return
+            fi
+            2 += stop
+            value stop value.length stop - str::substring = tail
+            tail.as_str source_reference_head = name
+            if path.as_str modules.get_scope std::Option::Some(imported) is else
+                UnresolvedReason::MissingDeclaration value.to_str NameResolution::Unresolved return
+            fi
+            if name imported.get std::Option::Some(SourceBinding::Declaration(key)) is else
+                UnresolvedReason::MissingDeclaration value.to_str NameResolution::Unresolved return
+            fi
+            name.length += stop
+            key.clone
+        }
+    end = key
+    value stop value.length stop - str::substring = suffix
+    f"{sigil}{key}{suffix}" NameResolution::Resolved
 }
 
 # The first name in a source reference, without a borrow or function-reference sigil.

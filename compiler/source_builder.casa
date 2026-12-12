@@ -24,12 +24,12 @@ pub struct ParseState {
     pub recovery_required: bool
     pub store_mutated:     bool
     pub constant_errors:   u64
-    type_references:       std::List[common::TypeReference]
+    source_references:     std::List[common::SourceReference]
 }
 
 impl ParseState {
     pub fn new diagnostics:error::Diagnostics -> ParseState {
-        std::List[common::TypeReference]::new 0 false false true diagnostics ParseState
+        std::List[common::SourceReference]::new 0 false false true diagnostics ParseState
     }
 
     # Retain a written type segment and the store key it resolved to.
@@ -39,16 +39,14 @@ impl ParseState {
         name:$str
         span:common::Span
     {
-        span std::Option[std::String]::None name token self.record_reference
+        span common::ReferenceKind::Type name token self.record_reference
     }
 
-    # Retain the `span` segment of `token`. A `variant` makes the segment name that
-    # variant of the `name` enum.
     fn record_reference
         self:mut$ParseState
         token:$common::Token
         name:$str
-        variant:std::Option[std::String]
+        kind:common::ReferenceKind
         span:common::Span
     {
         span.length = length
@@ -56,11 +54,11 @@ impl ParseState {
         if 0 length == then
             return
         fi
-        variant name.to_str length token
+        kind name.to_str length token
             .location
             .span
             .offset offset + token.location.with_span
-        common::TypeReference self.type_references.push
+        common::SourceReference self.source_references.push
     }
 
     pub fn record_error
@@ -120,9 +118,9 @@ impl ParseState {
 
     pub fn store_was_mutated self:$ParseState -> bool { self.store_mutated }
 
-    pub fn into_parts self:ParseState -> error::Diagnostics std::List[common::TypeReference] {
+    pub fn into_parts self:ParseState -> error::Diagnostics std::List[common::SourceReference] {
         self match
-            ParseState { diagnostics: diagnostics type_references: references } => diagnostics references
+            ParseState { diagnostics: diagnostics source_references: references } => diagnostics references
         end
     }
 }
@@ -403,7 +401,7 @@ impl Parser {
         self match
             Parser { store: store analyzed_files: analyzed_files state: state bodies: bodies } => {
                 state.into_parts = references = diagnostics
-                references store.type_references.append
+                references store.source_references.append
                 store analyzed_files diagnostics bodies.into_bodies
             }
         end
@@ -651,31 +649,24 @@ struct TypeBinding {
 }
 
 pub struct NameResolver {
-    pub tokens:          $std::List[common::Token]
-    pub names:           std::Map[std::String common::SourceBinding]
-    type_bindings:       std::List[TypeBinding]
-    array_arity:         u64
-    pub module_prefixes: std::List[std::String]
+    pub tokens:    $std::List[common::Token]
+    pub names:     std::Map[std::String common::SourceBinding]
+    type_bindings: std::List[TypeBinding]
+    array_arity:   u64
+    modules:       common::ModuleBindings
 }
 
 impl NameResolver {
     pub fn new tokens:$std::List[common::Token] -> NameResolver {
-        std::List[std::String]::new 0 std::List[TypeBinding]::new std::Map[std::String common::SourceBinding]::new tokens NameResolver
+        common::ModuleBindings::new 0 std::List[TypeBinding]::new std::Map[std::String common::SourceBinding]::new tokens NameResolver
     }
 
     fn copy_module_scope self:mut$NameResolver parser:$Parser {
         parser.current_module.array_arity = self.array_arity
-        for
-            binding in parser
-                .store
-                .root_names
-                .iter
-        do
-            binding.first.clone self.module_prefixes.push
-        done
-        for prefix in parser.source_prefixes.iter do
-            prefix.second.clone self.module_prefixes.push
-        done
+        parser
+            .store
+            .module_bindings
+            .clone = self.modules
     }
 
     pub fn restore_type_bindings self:mut$NameResolver count:u64 {
@@ -714,23 +705,20 @@ impl NameResolver {
         end
     }
 
-    pub fn resolve_name self:$NameResolver name:$str -> std::String {
+    pub fn resolve_name self:$NameResolver name:$str -> common::NameResolution {
         name common::source_reference_head = head
         if head.as_str name self.has_reference_binding then
-            name.to_str return
+            common::UnresolvedReason::TypeParameter name.to_str common::NameResolution::Unresolved return
         fi
-        if self.names name common::resolve_source_name std::Option::Some(resolved) is then
-            resolved return
+        self.modules self.names name common::resolve_source_name
+    }
+
+    # Declaration headers have already been bound, independently of local
+    # type parameters. Recovery can still encounter an incomplete header.
+    fn declaration_key self:$NameResolver name:$str -> std::String {
+        if name self.names.get_str std::Option::Some(common::SourceBinding::Declaration(key)) is then
+            key.clone return
         fi
-        if head.as_str "__casa_" str::starts_with ! then
-            name.to_str return
-        fi
-        for prefix in self.module_prefixes.iter do
-            if head.as_str prefix.as_str str::starts_with then
-                # No source binding exists. An unspellable suffix prevents store-key access.
-                f"{name}@unbound" return
-            fi
-        done
         name.to_str
     }
 }
@@ -756,6 +744,7 @@ fn read_constant_type_argument
     state:mut$ParseState
 -> std::Option[common::Type] {
     if name store.constants.get_str std::Option::Some(named_constant) is then
+        spelling name location common::SourceReference::constant state.source_references.push
         named_constant.value match
             common::ConstantValue::Int(integer) => {
                 common::BuiltinType::U64 = integer_type
@@ -836,15 +825,26 @@ fn resolve_type_head
             std::String::new std::Option[common::BorrowAccess]::None common::Type::Unknown std::Option::Some return
         fi
         if
-            common::TokenKind::Identifier base_token.kind !=
-            base_token.value.as_str resolver.resolve_name.as_str is_type_argument_literal ! &&
+            common::TokenKind::Identifier base_token.kind != base_token.value.as_str is_type_argument_literal ! &&
         then
             base_token.location "Expected type name" common::ErrorKind::UnexpectedToken state.record_error
         fi
-        base_token.value.as_str resolver.resolve_name = base
-        if base.as_str "@unbound" str::ends_with then
-            base_token.location f"Type `{base_token.value}` is not defined in this module" common::ErrorKind::UndefinedName state.record_error_string
-        fi
+        base_token.value.as_str resolver.resolve_name match
+            common::NameResolution::Resolved(key) => key = base
+            common::NameResolution::Unresolved(spelling reason) => {
+                # An unknown nominal type can stay symbolic. Never let it
+                # stand for a declaration outside this scope.
+                if
+                    reason common::UnresolvedReason::TypeParameter !=
+                    reason common::UnresolvedReason::MissingBinding !=
+                    spelling.as_str common::source_reference_head.as_str store.has_declaration_key || &&
+                then
+                    base_token.location f"Type `{spelling}` is not defined in this module" common::ErrorKind::UndefinedName state.record_error_string
+                    std::String::new std::Option[common::BorrowAccess]::None common::Type::Unknown std::Option::Some return
+                fi
+                spelling = base
+            }
+        end
     fi
     base.as_str common::parse_borrow_prefix = borrow_prefix
     if borrow_prefix std::Option::Some(access) is then
@@ -861,7 +861,10 @@ fn resolve_type_head
         fi
     fi
 
-    if base.as_str resolver.find_type_binding std::Option::Some(binding) is then
+    if
+        token.value.as_str "::" str::contains !
+        base.as_str resolver.find_type_binding std::Option::Some(binding) is &&
+    then
         binding.kind match
             TypeBindingKind::Variable | TypeBindingKind::DefaultReceiver => base.clone common::Type::TypeVar
             TypeBindingKind::Constant(builtin) => builtin copy base.clone common::ConstType::symbolic common::Type::Const
@@ -921,10 +924,7 @@ fn resolve_parsed_type
             fi
         fi
     fi
-    if
-        common::TokenKind::Identifier token.kind == base store.builtins.has ! &&
-        base.as_str "@unbound" str::ends_with ! &&
-    then
+    if common::TokenKind::Identifier token.kind == base store.builtins.has ! && then
         token.value.as_str common::path_name_spans.name copy base.as_str token state.record_type_reference
     fi
     if parsed.arguments std::Option::Some(arguments) is then
@@ -977,22 +977,44 @@ fn resolve_parsed_bound
     resolver:$NameResolver
     state:mut$ParseState
     store:$common::SymbolStore
--> common::TraitBound {
+    supertrait:bool
+-> std::Option[common::TraitBound] {
     parsed.token resolver
         .tokens
         .get
         .unwrap = token
-    token.value.as_str resolver.resolve_name = name
-    if common::TokenKind::Identifier token.kind != then
-        token.location "Expected trait name" common::ErrorKind::UnexpectedToken state.record_error
-    else
-        token.value.as_str common::path_name_spans.name copy name.as_str token state.record_type_reference
-    fi
+    # In C[A]: A the supertrait must name a visible declaration. Only
+    # the unqualified parameter can be substituted on use of C[B].
+    std::Option[std::String]::None = parameter
+    token.value.as_str resolver.resolve_name match
+        common::NameResolution::Resolved(key) => key std::Option::Some
+        common::NameResolution::Unresolved(spelling reason) => {
+            if
+                supertrait reason common::UnresolvedReason::TypeParameter == && parsed.arguments.is_none &&
+                spelling resolver.names.get std::Option::Some(common::SourceBinding::Declaration(key)) is &&
+            then
+                spelling std::Option::Some = parameter
+                key.clone std::Option::Some
+            else
+                token.location f"Trait `{spelling}` is not defined" common::ErrorKind::UndefinedName state.record_error_string
+                std::Option[std::String]::None
+            fi
+        }
+    end = resolved
+    # Diagnose the bound before its arguments, even if lookup failed.
     std::List[common::Type]::new = arguments
     if parsed.arguments std::Option::Some(types) is then
         true store state resolver types.parameters resolve_parsed_arguments = arguments
     fi
-    arguments name common::TraitBound
+    if resolved std::Option::Some(name) is else
+        std::Option[common::TraitBound]::None return
+    fi
+    if common::TokenKind::Identifier token.kind != then
+        token.location "Expected trait name" common::ErrorKind::UnexpectedToken state.record_error
+    elif parameter.is_none then
+        token.value.as_str common::path_name_spans.name copy name.as_str token state.record_type_reference
+    fi
+    arguments name parameter common::TraitBound std::Option::Some
 }
 
 pub fn char_literal_codepoint value:$str -> std::Option[i64] {
@@ -1269,8 +1291,16 @@ fn read_constant_reference
     store:$common::SymbolStore
     nonconstant_names:$std::Set[std::String]
     diagnostics:mut$error::Diagnostics
+    references:mut$std::List[common::SourceReference]
 -> std::Option[constant_eval::EvalValue] {
-    term.spelling.as_str resolver.resolve_name = name
+    if term.spelling.as_str resolver.resolve_name common::NameResolution::Resolved(name) is else
+        if term.spelling.as_str nonconstant_names.has_str then
+            term.location f"`{term.spelling}` is not a constant" common::ErrorKind::TypeMismatch diagnostics.record_error_string
+        else
+            term.location f"Unknown constant `{term.spelling}`" common::ErrorKind::UndefinedName diagnostics.record_error_string
+        fi
+        std::Option[constant_eval::EvalValue]::None return
+    fi
     if
         name.as_str store
             .constants
@@ -1285,6 +1315,7 @@ fn read_constant_reference
             term.location f"Constant `{term.spelling}` is private" common::ErrorKind::InvalidScope diagnostics.record_error_string
             std::Option[constant_eval::EvalValue]::None return
         fi
+        term.spelling.as_str name.as_str term.location common::SourceReference::constant references.push
         term.location.clone found.typ.clone found.value.clone constant_eval::EvalValue::new std::Option::Some return
     fi
     if
@@ -1336,18 +1367,19 @@ impl Parser {
         declaration:$grammar::DeclarationSyntax
         initializer:$grammar::ConstantSyntax
     {
-        declaration.name.as_str resolver.resolve_name = name
+        declaration.name.as_str resolver.declaration_key = name
         std::Option[common::BuiltinType]::None = annotation
         if initializer.annotation std::Option::Some(written) is then
             common::Type::Unknown = annotation_type
             if written grammar::ConstantAnnotation::Name(type_name location) is then
-                type_name.as_str resolver.resolve_name = resolved_name
-                if
-                    self.state self.store location type_name.as_str resolved_name.as_str read_constant_type_argument std::Option::Some(constant_type) is
-                then
-                    constant_type = annotation_type
-                else
-                    resolved_name.as_str common::parse_type_str = annotation_type
+                if type_name.as_str resolver.resolve_name common::NameResolution::Resolved(resolved_name) is then
+                    if
+                        self.state self.store location type_name.as_str resolved_name.as_str read_constant_type_argument std::Option::Some(constant_type) is
+                    then
+                        constant_type = annotation_type
+                    else
+                        resolved_name.as_str common::parse_type_str = annotation_type
+                    fi
                 fi
             fi
             if annotation_type common::Type::Builtin(builtin) is then
@@ -1367,9 +1399,10 @@ impl Parser {
         fi
         self.store = store: $common::SymbolStore
         self.current_module.nonconstant_names = nonconstant_names: $std::Set[std::String]
+        std::List[common::SourceReference]::new = references
         {
             = term: $grammar::ConstantTerm = diagnostics: mut$error::Diagnostics
-            diagnostics nonconstant_names store resolver term read_constant_reference
+            references diagnostics nonconstant_names store resolver term read_constant_reference
         } = resolve_reference
         if
             self.state.diagnostics resolve_reference declaration.location annotation initializer constant_eval::evaluate_initializer std::Option::Some(checked) is
@@ -1383,6 +1416,10 @@ impl Parser {
                 declaration.location f"Constant `{declaration.name}` is already defined" common::ErrorKind::DuplicateName self.state.record_error_string
                 return
             fi
+            references self
+                .state
+                .source_references
+                .append
             declaration.location.clone checked.typ.clone checked.value.clone name.clone common::Constant = constant
             constant name self.put_constant
         fi
@@ -1432,7 +1469,12 @@ fn resolve_parameter_bounds
             .tokens
             .get
             .unwrap = bound_token
-        bound_token.value.as_str resolver.resolve_name = bound_name
+        if
+            bound_token.value.as_str resolver.resolve_name common::NameResolution::Resolved(bound_name) is
+        else
+            false parser.store parser.state resolver parsed_bound resolve_parsed_bound drop
+            continue
+        fi
         bound_name parser
             .store
             .traits
@@ -1441,7 +1483,11 @@ fn resolve_parameter_bounds
         if definition.is_none then
             bound_token.location f"Trait `{bound_token.value}` is not defined" common::ErrorKind::UndefinedName parser.state.record_error_string
         fi
-        parser.store parser.state resolver parsed_bound resolve_parsed_bound = bound
+        if
+            false parser.store parser.state resolver parsed_bound resolve_parsed_bound std::Option::Some(bound) is
+        else
+            continue
+        fi
         if definition std::Option::Some(trait_definition) is then
             trait_definition.type_params.length
         else
@@ -1538,7 +1584,10 @@ fn resolve_derived_traits
             .tokens
             .get
             .unwrap = token
-        token.value.as_str resolver.resolve_name = name
+        if token.value.as_str resolver.resolve_name common::NameResolution::Resolved(name) is else
+            token.location f"Trait `{token.value}` is not defined" common::ErrorKind::UndefinedName state.record_error_string
+            continue
+        fi
         token.value.as_str common::path_name_spans.name copy name.as_str token state.record_type_reference
         if name.as_str traits common::string_list_contains then
             token.location f"Trait `{token.value}` is derived more than once" common::ErrorKind::DuplicateName state.record_error_string
@@ -1594,7 +1643,7 @@ fn construct_enum
     if 0 variants.length == then
         declaration.location "Enum must have at least one variant" common::ErrorKind::Syntax parser.state.record_error
     fi
-    declaration.name.as_str resolver.resolve_name = name
+    declaration.name.as_str resolver.declaration_key = name
     variant_locations derived_traits type_vars variant_types declaration.location.clone variants name common::CasaEnum
     inherited_bindings resolver.restore_type_bindings
 }
@@ -1620,7 +1669,7 @@ pub fn make_derived_trait_bounds
             continue
         fi
         std::List[common::TraitBound]::new = type_bounds
-        std::List[common::Type]::new trait_name.to_str common::TraitBound type_bounds.push
+        std::List[common::Type]::new trait_name.to_str common::TraitBound::new type_bounds.push
         type_bounds type_variable.clone trait_bounds.set
     done
     trait_bounds
@@ -1779,7 +1828,7 @@ fn install_derived_trait_impl
     methods.clone
     trait_bounds
     aggregate.type_vars.clone
-    std::List[common::Type]::new trait_name.to_str common::TraitBound
+    std::List[common::Type]::new trait_name.to_str common::TraitBound::new
     aggregate.receiver.clone
     common::TraitImpl
     parser register_trait_impl
@@ -2215,7 +2264,7 @@ fn make_derived_clone_function parser:mut$Parser aggregate:$DerivedAggregate -> 
     std::Map[std::String std::String]::new
     bounds
     aggregate.type_vars.clone
-    std::List[common::Type]::new common::STD_CLONE_TRAIT.to_str common::TraitBound
+    std::List[common::Type]::new common::STD_CLONE_TRAIT.to_str common::TraitBound::new
     aggregate.receiver.clone
     common::TraitImpl = trait_impl
     f"{aggregate.receiver.match_base}::clone" common::FunctionOrigin::DerivedMethod
@@ -2530,7 +2579,7 @@ pub fn register_builtin_copy_impls parser:mut$Parser {
         std::Map[std::String std::String]::new
         std::Map[std::String std::List[common::TraitBound]]::new
         std::List[std::String]::new
-        std::List[common::Type]::new common::STD_COPY_TRAIT.to_str common::TraitBound
+        std::List[common::Type]::new common::STD_COPY_TRAIT.to_str common::TraitBound::new
         receiver
         common::TraitImpl
         parser register_trait_impl
@@ -2572,6 +2621,7 @@ pub fn create_member_accessor
     getter_stack_effect location.clone getter_ops getter_name.clone
     FunctionSource::with_stack_effect = getter
     common::FunctionOrigin::Getter = getter.declaration.origin
+    member_name.to_str struct_name.to_str common::MemberName std::Option::Some = getter.declaration.member
 
     if
         getter_name.as_str parser
@@ -2602,6 +2652,7 @@ pub fn create_member_accessor
     setter_stack_effect location.clone setter_ops setter_name.clone
     FunctionSource::with_stack_effect = setter
     common::FunctionOrigin::Setter = setter.declaration.origin
+    f"set_{member_name}" struct_name.to_str common::MemberName std::Option::Some = setter.declaration.member
 
     if
         setter_name.as_str parser
@@ -2629,7 +2680,7 @@ fn construct_struct
     parser.state resolver parsed.derives resolve_derived_traits = derived_traits
     std::List[common::Member]::new = members
     type_vars common::string_list_to_set = type_variables
-    declaration.name.as_str resolver.resolve_name = name
+    declaration.name.as_str resolver.declaration_key = name
     for member in parsed.members.iter do
         member.name_token resolver
             .tokens
@@ -2772,7 +2823,11 @@ fn construct_trait
     TypeBindingKind::TraitSelf common::TRAIT_SELF_TYPE.to_str TypeBinding resolver.type_bindings.push
     std::List[common::TraitBound]::new = supertraits
     for parsed_bound in parsed.supertraits.iter do
-        parser.store parser.state resolver parsed_bound resolve_parsed_bound = bound
+        if
+            true parser.store parser.state resolver parsed_bound resolve_parsed_bound std::Option::Some(bound) is
+        else
+            continue
+        fi
         if
             bound.name parser
                 .store
@@ -2832,7 +2887,7 @@ fn construct_trait
         inherited_method_bindings resolver.restore_type_bindings
         name_token.location.clone default_function method_type_vars effect name_token.value.clone common::TraitMethod methods.push
     done
-    declaration.name.as_str resolver.resolve_name = name
+    declaration.name.as_str resolver.declaration_key = name
     declaration.location.clone supertraits methods type_params name common::CasaTrait
     inherited_bindings resolver.restore_type_bindings
 }
@@ -2847,7 +2902,7 @@ fn parse_default_method
     type_vars:$std::Set[std::String]
     type_parameters:$std::List[std::String]
 -> std::Option[std::String] {
-    declaration.name.as_str resolver.resolve_name = trait_name
+    declaration.name.as_str resolver.declaration_key = trait_name
     f"{trait_name}::{method_token.value}" = default_name
     # The trait keeps TraitSelf. Its default body is checked as an ordinary
     # generic function with a bound receiver variable (ADR-0164).
@@ -2859,7 +2914,7 @@ fn parse_default_method
         parameter.clone common::Type::TypeVar arguments.push
     done
     std::List[common::TraitBound]::new = bounds
-    arguments trait_name common::TraitBound bounds.push
+    arguments trait_name common::TraitBound::new bounds.push
     bounds common::TRAIT_SELF_TYPE.to_str default_effect.trait_bounds.set
     f"default:{default_name}" = recipe_name
     default_effect method_token.location.clone recipe_name.clone make_default_method_function = recipe
@@ -4239,7 +4294,7 @@ pub fn set_module_source_name
     diagnostics:mut$error::Diagnostics
 {
     if source_name.as_str names.get_str std::Option::Some(existing) is then
-        if binding.identity existing.identity != binding.is_module existing.is_module != || then
+        if binding existing != then
             location f"Module name `{source_name}` conflicts with another declaration or import" common::ErrorKind::DuplicateName diagnostics.record_error_string
         fi
         return
@@ -4365,7 +4420,6 @@ impl Parser {
         fi
         = prefix
         prefix.clone path.to_str self.source_prefixes.set
-        path prefix.as_str self.store.record_module_stem
         prefix
     }
 }
@@ -4531,7 +4585,7 @@ fn public_declaration_name
         .get
         .unwrap = name
     if common::TokenKind::Identifier name.kind == then
-        name.value.as_str resolver.resolve_name std::Option::Some return
+        name.value.as_str resolver.declaration_key std::Option::Some return
     fi
     std::Option[std::String]::None
 }
@@ -4726,33 +4780,29 @@ impl Parser {
         end
     }
 
-    # Keep the receiver before a trait qualifier. The operation or explicit type
-    # arguments retain the trait itself, but cannot also answer for the receiver.
-    fn record_qualified_receiver self:mut$Parser resolver:$NameResolver name:$grammar::NameSyntax {
-        name.token resolver
-            .tokens
-            .get
-            .unwrap = token
-        token.value.clone = spelling
-        if name.member.is_none then
-            spelling.as_str common::path_name_spans.name copy = member
-            if member.offset 2 < then
-                return
-            fi
-            spelling.as_str 0 member.offset 2 - str::substring = spelling
+    # Resolve each written receiver before method selection can replace it
+    # with a trait, an implementation, or a specialized function.
+    fn record_qualifiers self:mut$Parser resolver:$NameResolver token:$common::Token {
+        token.value.as_str common::path_name_spans = spans
+        if spans.qualifier std::Option::Some(qualifier) is else
+            return
         fi
-        spelling.as_str common::path_name_spans = spans
-        if spans.qualifier std::Option::Some(receiver) is then
-            spelling.as_str 0 receiver.offset receiver.length + str::substring = prefix
-            if prefix.as_str "&" str::starts_with then
-                prefix.as_str 1 prefix.length 1 - str::substring = prefix
+        token.value.as_str 0 qualifier.offset qualifier.length + str::substring = path
+        if path.as_str "&" str::starts_with then 1 else 0 fi = start: u64
+        path.as_str start path.length start - str::substring = prefix
+        if path.as_str common::path_name_spans.qualifier std::Option::Some(receiver) is then
+            path.as_str start receiver.offset receiver.length + start - str::substring = first
+            if
+                first resolver.names.get std::Option::Some(common::SourceBinding::Module(_)) is !
+                first.as_str resolver.resolve_name common::NameResolution::Resolved(receiver_key) is &&
+            then
+                # Both the receiver and the trait are written in Plain::Tagged::tag.
+                receiver copy first common::ReferenceKind::Qualifier receiver_key.as_str token self.state.record_reference
+                path.as_str qualifier.offset qualifier.length str::substring = prefix
             fi
-            prefix.as_str common::source_reference_head = head
-            if head.as_str prefix.as_str resolver.has_reference_binding then
-                return
-            fi
-            prefix.as_str resolver.resolve_name = resolved
-            receiver copy resolved.as_str token self.state.record_type_reference
+        fi
+        if prefix.as_str resolver.resolve_name common::NameResolution::Resolved(key) is then
+            qualifier copy prefix common::ReferenceKind::Qualifier key.as_str token self.state.record_reference
         fi
     }
 
@@ -4765,11 +4815,13 @@ impl Parser {
         scope:$common::Function
         ops:mut$std::List[common::Op]
     {
-        name resolver self.record_qualified_receiver
         name.token resolver
             .tokens
             .get
             .unwrap = token
+        if name.check.is_none then
+            token resolver self.record_qualifiers
+        fi
         if token self.is_rejected_reference then
             token.location common::OpValue::Rejected common::Op::new ops.push
         elif ops token lower_pointer_name ! then
@@ -4818,7 +4870,15 @@ impl Parser {
             .get
             .unwrap = token
         false self.store self.state resolver arguments.parameters resolve_parsed_arguments = type_args
-        token.value.as_str resolver.resolve_name = base
+        # A missing receiver stays on the unresolved identifier until body resolution.
+        false = resolved
+        token.value.as_str resolver.resolve_name match
+            common::NameResolution::Resolved(key) => {
+                true = resolved
+                key
+            }
+            common::NameResolution::Unresolved(spelling _) => spelling
+        end = base
         if base.as_str "&" str::starts_with then
             base.as_str 1 base.length 1 - str::substring = base
         fi
@@ -4827,13 +4887,20 @@ impl Parser {
             base.clone = referenced
             # In `&Token::Convert[i64]::convert`, the written name is the trait.
             if base.as_str "::" str::contains then
-                token.value.as_str span.offset span.length str::substring.as_str resolver.resolve_name = referenced
+                if
+                    token.value.as_str span.offset span.length str::substring.as_str resolver.resolve_name common::NameResolution::Resolved(trait_key) is
+                then
+                    trait_key = referenced
+                fi
             fi
-            span referenced.as_str token self.state.record_type_reference
+            if resolved then
+                span referenced.as_str token self.state.record_type_reference
+            fi
             position copy resolver
                 .tokens
                 .get
                 .unwrap = member
+            member resolver self.record_qualifiers
             # The type reference retains the receiver. The operation names the member.
             member.location f"{token.value}::{member.value}" common::OpValue::Identifier common::Op::new
         else
@@ -4931,7 +4998,11 @@ impl Parser {
             .tokens
             .get
             .unwrap = token
-        token.value.as_str resolver.resolve_name = struct_name
+        if token.value.as_str resolver.resolve_name common::NameResolution::Resolved(struct_name) is else
+            token.location f"Struct `{token.value}` is not defined" common::ErrorKind::UndefinedName self.state.record_error_string
+            self.state.mark_output_unusable
+            return
+        fi
         if struct_name.as_str self.store.get_struct_member_names std::Option::Some(member_names) is else
             token.location f"Struct `{token.value}` is not defined" common::ErrorKind::UndefinedName self.state.record_error_string
             self.state.mark_output_unusable
@@ -5012,6 +5083,7 @@ impl Parser {
                             .tokens
                             .get
                             .unwrap = token
+                        token resolver self.record_qualifiers
                         token.location token.value.clone common::OpValue::Identifier common::Op::new items.push
                     fi
                 }
@@ -5164,12 +5236,24 @@ impl Parser {
                     fi
                     true field.value resolver self.lower_pattern label.value.clone values.set
                 done
-                token.value.as_str resolver.resolve_name = struct_name
+                if token.value.as_str resolver.resolve_name common::NameResolution::Resolved(struct_name) is else
+                    token.location f"Struct `{token.value}` is not defined" common::ErrorKind::UndefinedName self.state.record_error_string
+                    common::PatternValue::Wildcard return
+                fi
                 token.value.as_str common::path_name_spans.name copy struct_name.as_str token self.state.record_type_reference
                 values struct_name common::StructPattern common::PatternValue::Struct return
             fi
         fi
-        token.value.as_str resolver.resolve_name = name
+        token.value.as_str resolver.resolve_name match
+            common::NameResolution::Resolved(key) => key
+            common::NameResolution::Unresolved(spelling _) => {
+                if spelling.as_str "::" str::contains then
+                    token.location f"Enum `{spelling}` is not defined" common::ErrorKind::UndefinedName self.state.record_error_string
+                    common::PatternValue::Wildcard return
+                fi
+                spelling
+            }
+        end = name
         if name.as_str "::" str::find std::Option::Some(separator) is else
             if pattern.payload std::Option::Some(payload) is then
                 if payload grammar::PatternPayloadSyntax::Variant(open _) is then
@@ -5201,7 +5285,8 @@ impl Parser {
         if spans.qualifier std::Option::Some(span) is then
             span copy enum_name.as_str token self.state.record_type_reference
         fi
-        spans.name copy variant_name.clone std::Option::Some enum_name.as_str token self.state.record_reference
+        spans.name copy token.value.clone variant_name.clone common::ReferenceKind::Variant
+        enum_name.as_str token self.state.record_reference
         std::Option[i64]::None variant_name enum_name common::EnumVariant::new = variant
         if pattern.payload std::Option::Some(payload) is then
             if payload grammar::PatternPayloadSyntax::Variant(_ items) is then
@@ -5360,7 +5445,13 @@ impl Parser {
             done
             trait_bounds effect common::StackEffect::set_trait_bounds
         fi
+        # A method can refer to its implementation's type parameters.
         type_vars common::string_list_to_set = function_type_vars
+        for binding in resolver.type_bindings.iter do
+            if binding.kind TypeBindingKind::Variable is then
+                binding.name.clone function_type_vars.add
+            fi
+        done
         function_type_vars effect common::canonicalize_stack_effect_type_vars
         std::List[common::Op]::new = ops
         std::List[common::Variable]::new = variables
@@ -5416,7 +5507,7 @@ impl Parser {
             .unwrap
             .clone = name_token
         "Unexpected token in extern parameter list" self.store self.state resolver function.signature resolve_signature = effect
-        effect name_token.location.clone std::List[common::Op]::new name_token.value.as_str resolver.resolve_name
+        effect name_token.location.clone std::List[common::Op]::new name_token.value.as_str resolver.declaration_key
         FunctionSource::with_stack_effect = source
         true = source.declaration.is_unsafe
         name_token.value.clone std::Option::Some = source.declaration.extern_symbol
@@ -5478,7 +5569,9 @@ impl Parser {
                 .get
                 .unwrap
                 .clone = trait_token
-            self.store self.state resolver parsed resolve_parsed_bound = bound
+            if false self.store self.state resolver parsed resolve_parsed_bound std::Option::Some(bound) is else
+                continue
+            fi
             for argument_index in bound.type_args.length 0 std::Range::new do
                 type_var_set argument_index bound
                     .type_args
@@ -5525,6 +5618,7 @@ impl Parser {
             else
                 f"{impl_name}::{method_name}" = fn_name
             fi
+            method_name impl_name.clone common::MemberName std::Option::Some = function.declaration.member
             fn_name.clone function.declaration common::Function::set_name
             # Merge inherited type vars, trait bounds, and constant parameters
             if 0 type_vars.length != 0 const_params.length != || then
@@ -5654,7 +5748,7 @@ impl Parser {
             source
                 .declaration
                 .name
-                .as_str resolver.resolve_name = source.declaration.name
+                .as_str resolver.declaration_key = source.declaration.name
             common::KeywordKind::Unsafe keyword == source.declaration common::Function::set_is_unsafe
             source
         fi = source
@@ -5956,7 +6050,7 @@ pub fn parse_imports
     parser match
         Parser { bodies: bodies store: store state: state analyzed_files: analyzed_files source_prefixes: prefixes imports: imports } => {
             state.into_parts = references drop
-            references store.type_references.append
+            references store.source_references.append
             bodies.into_bodies store imports prefixes analyzed_files
         }
     end = analyzed_files = prefixes = imports = store = bodies
@@ -6125,6 +6219,124 @@ fn resolve_closure
     fi
 }
 
+# Bound dispatch uses only a written type parameter. An unrelated declaration
+# may have a storage key with the same spelling.
+fn is_parameter_reference
+    store:$common::SymbolStore
+    function:$common::Function
+    spelling:$str
+    file:$str
+-> bool {
+    if
+        function
+            .stack_effect
+            .type_vars
+            .is_empty function
+            .stack_effect
+            .const_params
+            .is_empty &&
+    then
+        false return
+    fi
+    spelling common::source_reference_head = head
+    if
+        head.as_str common::TRAIT_SELF_TYPE == function.origin common::FunctionOrigin::DefaultMethod is &&
+        file store.module_bindings.get_scope std::Option::Some(names) is &&
+    then
+        if head names.get std::Option::Some(common::SourceBinding::Module(_)) is then
+            false return
+        fi
+    fi
+    head function
+        .stack_effect
+        .type_vars
+        .has head function
+        .stack_effect
+        .const_params
+        .has ||
+}
+
+fn resolve_identifier
+    store:$common::SymbolStore
+    function:$common::Function
+    spelling:$str
+    operation:mut$common::Op
+    errors:mut$std::List[error::CasaError]
+    array_item:bool
+-> std::Option[std::String] {
+    if spelling function.variables common::variable_list_contains then
+        spelling.to_str common::OpValue::PushVar operation common::Op::set_value
+        std::Option[std::String]::None return
+    fi
+    if
+        operation
+            .location
+            .file
+            .as_str spelling function store is_parameter_reference
+    then
+        if array_item ! then
+            if errors spelling operation function try_resolve_trait_method_call then
+                std::Option[std::String]::None return
+            fi
+        fi
+        common::UnresolvedReason::TypeParameter spelling.to_str common::NameResolution::Unresolved
+    else
+        operation
+            .location
+            .file
+            .as_str spelling store.resolve_name
+    fi = resolution
+
+    # An ordinary call names a declared function before a capture or root
+    # local. Array entries and all variable lookups use the written name.
+    spelling function.captures common::variable_list_contains = captured
+    if captured spelling store.variables.has_str || then
+        if array_item ! then
+            resolution = lookup: $common::NameResolution
+            if lookup common::NameResolution::Resolved(key) is then
+                if key.as_str store.has_function then
+                    key.clone std::Option::Some return
+                fi
+            fi
+        fi
+        if captured then
+            spelling.to_str common::OpValue::PushCapture operation common::Op::set_value
+        elif errors operation.location store function spelling reject_root_local_capture ! then
+            spelling.to_str common::OpValue::PushVar operation common::Op::set_value
+        fi
+        std::Option[std::String]::None return
+    fi
+    resolution match
+        common::NameResolution::Resolved(key) => key std::Option::Some
+        common::NameResolution::Unresolved(name reason) => {
+            name.as_str "&" str::starts_with = reference
+            if reference then
+                name.as_str 1 name.length 1 - str::substring = name
+                if name.is_empty then
+                    operation.location.clone "Expected function name after `&`".to_str common::ErrorKind::Syntax error::CasaError::new errors.push
+                    std::Option[std::String]::None return
+                fi
+                f"Function `{name}` is not defined"
+            else
+                f"Identifier `{name}` is not defined"
+            fi = message
+            if reason common::UnresolvedReason::MissingBinding == then
+                if
+                    operation
+                        .location
+                        .file
+                        .as_str name.as_str store.find_imported_namespace_replacement std::Option::Some(replacement) is
+                then
+                    if reference then "&" else "" fi = sigil
+                    f"{message}. Use `{sigil}{replacement}`" = message
+                fi
+            fi
+            operation.location.clone message common::ErrorKind::UndefinedName error::CasaError::new errors.push
+            std::Option[std::String]::None
+        }
+    end
+}
+
 pub fn resolve_array_identifiers
     store:mut$common::SymbolStore
     items:mut$std::List[common::Op]
@@ -6141,39 +6353,15 @@ pub fn resolve_array_identifiers
         elif entry.value common::OpValue::ExprGroup(group_inner) is then
             bodies diagnostics function group_inner store resolve_identifiers
         elif entry.value common::OpValue::Identifier(name_reference) is then
-            entry
-                .location
-                .file
-                .as_str name_reference.as_str store.resolve_name = resolved_name
             if
-                name_reference.as_str function.variables common::variable_list_contains
-                name_reference.as_str function.captures common::variable_list_contains ||
-                name_reference.as_str store.variables.has_str function.can_capture_root_locals && ||
-                name_reference.as_str common::source_reference_head.as_str function
-                    .stack_effect
-                    .type_vars
-                    .has_str ||
-            then
-                name_reference.clone = resolved_name
+                true errors entry name_reference.as_str function store resolve_identifier std::Option::Some(resolved_name) is
+            else
+                continue
             fi
-            if resolved_name.as_str function.variables common::variable_list_contains then
-                resolved_name.clone common::OpValue::PushVar entry common::Op::set_value
-            elif resolved_name.as_str function.captures common::variable_list_contains then
-                resolved_name.clone common::OpValue::PushCapture entry common::Op::set_value
-            elif
-                errors entry.location store function resolved_name.as_str
-                reject_root_local_capture
-            then
-            elif
-                resolved_name.as_str store
-                    .variables
-                    .get_str
-                    .is_some
-            then
-                resolved_name.clone common::OpValue::PushVar entry common::Op::set_value
-            elif
+            if
                 resolved_name.as_str store.constants.get_str = constant_opt constant_opt std::Option::Some(constant) is
             then
+                name_reference.as_str resolved_name.as_str entry.location common::SourceReference::constant store.source_references.push
                 constant entry.resolve_constant
             elif errors resolved_name.as_str entry store try_resolve_enum_variant_ident then
             elif resolved_name.as_str store.has_function then
@@ -6384,15 +6572,18 @@ fn resolve_assignment
     fi
     name.as_str "." str::split.unwrap = parts
     0 parts.get.unwrap = root
-    if root.as_str store.constants.has_str then
+    if
         operation
             .location
             .file
-            .as_str root.as_str store.format_name_for_source = source_name
-        operation.location.clone f"Cannot assign to constant `{source_name}`"
-        common::ErrorKind::Syntax error::CasaError::new errors.push
-        common::OpValue::Rejected = operation.value
-        return
+            .as_str root.as_str store.resolve_name common::NameResolution::Resolved(key) is
+    then
+        if key.as_str store.constants.has_str then
+            operation.location.clone f"Cannot assign to constant `{root}`"
+            common::ErrorKind::Syntax error::CasaError::new errors.push
+            common::OpValue::Rejected = operation.value
+            return
+        fi
     fi
     if
         operation.value common::OpValue::AssignVar is !
@@ -6460,42 +6651,25 @@ pub fn resolve_identifiers
         fi
 
         if current_op.value common::OpValue::Identifier(ident_ref) is then
-            current_op
-                .location
-                .file
-                .as_str ident_ref.as_str store.resolve_name = ident
             if
-                ident_ref.as_str function.variables common::variable_list_contains
-                ident_ref.as_str function.captures common::variable_list_contains ||
-                ident_ref.as_str store.variables.has_str function.can_capture_root_locals && ||
-                ident_ref.as_str common::source_reference_head.as_str function
-                    .stack_effect
-                    .type_vars
-                    .has_str ||
-            then
-                ident_ref.clone = ident
+                false resolve_errors current_op ident_ref.as_str function store resolve_identifier std::Option::Some(ident) is
+            else
+                continue
             fi
             if
                 ident.as_str current_op store is_private_identifier_or_receiver
                 ident.as_str current_op store can_defer_private_method_check !
                 &&
             then
-                current_op
-                    .location
-                    .file
-                    .as_str ident.as_str store.format_name_for_source = source_name
                 current_op.location.clone
-                f"Declaration `{source_name}` is private"
+                f"Declaration `{ident_ref}` is private"
                 common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
                 continue
             fi
-            if resolve_errors ident.as_str current_op function store try_resolve_fn_ref then
+            if resolve_errors ident.as_str current_op store try_resolve_fn_ref then
                 continue
             fi
             if ident.as_str current_op try_resolve_numeric_call then
-                continue
-            fi
-            if ident.as_str current_op function try_resolve_trait_method_call then
                 continue
             fi
             if resolve_errors ident.as_str current_op store try_resolve_enum_variant_ident then
@@ -6513,12 +6687,8 @@ pub fn resolve_identifiers
                     .file
                     .as_str ident.as_str store.is_private_from
             then
-                current_op
-                    .location
-                    .file
-                    .as_str ident.as_str store.format_name_for_source = source_name
                 current_op.location.clone
-                f"Declaration `{source_name}` is private"
+                f"Declaration `{ident_ref}` is private"
                 common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
                 continue
             fi
@@ -6716,12 +6886,19 @@ pub fn resolve_match_op
     fi
 }
 
+fn reject_drop_reference method:$str op:$common::Op errors:mut$std::List[error::CasaError] -> bool {
+    if "drop" method != then
+        false return
+    fi
+    op.location.clone "Reserved `drop` methods cannot be referenced".to_str common::ErrorKind::InvalidScope error::CasaError::new errors.push
+    true
+}
+
 # Try resolving `&name` and `&K::method` function references. Returns true
 # if the identifier begins with `&`, in which case the op has been rewritten
 # (or an error pushed) and the caller should skip further resolution.
 pub fn try_resolve_fn_ref
     store:mut$common::SymbolStore
-    function:mut$common::Function
     op:mut$common::Op
     ident:$str
     resolve_errors:mut$std::List[error::CasaError]
@@ -6734,15 +6911,21 @@ pub fn try_resolve_fn_ref
         op.location.clone "Expected function name after `&`".to_str common::ErrorKind::Syntax error::CasaError::new resolve_errors.push
         true return
     fi
+    if op.value common::OpValue::Identifier(written) is then
+        written.as_str 1 written.length 1 - str::substring
+    else
+        ref_name.clone
+    fi = source_name
     ref_name.as_str "::" str::split.unwrap = ref_parts
-    if
-        2 ref_parts.length == "drop" ref_parts.length 1 - ref_parts
-            .get
-            .unwrap
-            .as_str == &&
-    then
-        op.location.clone "Reserved `drop` methods cannot be referenced".to_str common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
-        true return
+    if 2 ref_parts.length == then
+        if
+            resolve_errors op 1 ref_parts
+                .get
+                .unwrap
+                .as_str reject_drop_reference
+        then
+            true return
+        fi
     fi
     if 3 ref_parts.length == then
         0 ref_parts
@@ -6787,40 +6970,18 @@ pub fn try_resolve_fn_ref
                         .file
                         .as_str method.function_name.as_str store.is_private_from
                 then
-                    op
-                        .location
-                        .file
-                        .as_str method.function_name.as_str store.format_name_for_source = source_name
                     op.location.clone
                     f"Function `{source_name}` is private"
                     common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
                     true return
                 fi
                 if is_unsafe then
-                    op
-                        .location
-                        .file
-                        .as_str method.function_name.as_str store.format_name_for_source = source_name
                     op.location.clone f"Unsafe function `{source_name}` cannot be referenced" common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
                     true return
                 fi
                 method.function_name.clone common::OpValue::FnPush op common::Op::set_value
                 true return
             fi
-        fi
-    fi
-    if
-        ref_name.as_str common::split_qualified_name std::Option::Some(std::Pair { first: ref_type_var second: ref_trait_method }) is
-    then
-        ref_type_var.as_str function
-            .stack_effect
-            .trait_bounds
-            .get_str = ref_bound_opt
-        if ref_bound_opt.is_some then
-            ref_type_var.to_str common::Type::TypeVar = receiver
-            receiver ref_trait_method common::DeferredTraitCall::unresolved
-            common::OpValue::TraitMethodRef op common::Op::set_value
-            true return
         fi
     fi
     if 2 ref_parts.length == then
@@ -6842,20 +7003,12 @@ pub fn try_resolve_fn_ref
                         .file
                         .as_str method.function_name.as_str store.is_private_from
                 then
-                    op
-                        .location
-                        .file
-                        .as_str method.function_name.as_str store.format_name_for_source = source_name
                     op.location.clone
                     f"Function `{source_name}` is private"
                     common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
                     true return
                 fi
                 if is_unsafe then
-                    op
-                        .location
-                        .file
-                        .as_str method.function_name.as_str store.format_name_for_source = source_name
                     op.location.clone f"Unsafe function `{source_name}` cannot be referenced" common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
                     true return
                 fi
@@ -6867,19 +7020,11 @@ pub fn try_resolve_fn_ref
     ref_name.as_str store.is_function_unsafe = ref_is_unsafe_opt
     if ref_is_unsafe_opt std::Option::Some(ref_is_unsafe) is then
         if ref_is_unsafe then
-            op
-                .location
-                .file
-                .as_str ref_name.as_str store.format_name_for_source = source_name
             op.location.clone f"Unsafe function `{source_name}` cannot be referenced" common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
             true return
         fi
         ref_name.clone common::OpValue::FnPush op common::Op::set_value
     else
-        op
-            .location
-            .file
-            .as_str ref_name.as_str store.format_name_for_source = source_name
         f"Function `{source_name}` is not defined" = message
         if
             op
@@ -6915,37 +7060,56 @@ pub fn try_resolve_enum_variant_ident
         index i64::try_from.unwrap std::Option::Some binding_name enum_name common::EnumVariant::new = enum_variant
         enum_variant common::OpValue::PushEnumVariant op common::Op::set_value
     else
-        op
-            .location
-            .file
-            .as_str enum_name.as_str store.format_name_for_source = source_name
+        if op.value common::OpValue::Identifier(written) is then
+            written.as_str common::path_name_spans.name copy = member
+            written.as_str 0 member.offset 2 - str::substring
+        else
+            op
+                .location
+                .file
+                .as_str enum_name.as_str store.format_name_for_source
+        fi = source_name
         op.location.clone f"Variant `{binding_name}` is not defined in enum `{source_name}`" common::ErrorKind::UndefinedName error::CasaError::new resolve_errors.push
     fi
     true
 }
 
 # Preserve `K::method` until the checked body has a concrete specialization.
-pub fn try_resolve_trait_method_call
-    function:mut$common::Function
+fn try_resolve_trait_method_call
+    function:$common::Function
     op:mut$common::Op
     ident:$str
+    errors:mut$std::List[error::CasaError]
 -> bool {
     if
         ident common::split_qualified_name std::Option::Some(std::Pair { first: type_var second: trait_method }) is
     else
         false return
     fi
+    type_var.as_str "&" str::starts_with = reference
+    if reference then
+        type_var.as_str 1 type_var.length 1 - str::substring = type_var
+    fi
     if
         type_var function
             .stack_effect
             .trait_bounds
-            .get
-            .is_some !
+            .has ! trait_method.as_str "::" str::contains ||
     then
         false return
     fi
-    type_var.to_str common::Type::TypeVar = receiver
-    receiver trait_method common::DeferredTraitCall::unresolved common::OpValue::TraitMethodCall op common::Op::set_value
+    if reference then
+        if errors op trait_method.as_str reject_drop_reference then
+            true return
+        fi
+    fi
+    type_var common::Type::TypeVar trait_method common::DeferredTraitCall::unresolved
+    if reference then
+        common::OpValue::TraitMethodRef
+    else
+        common::OpValue::TraitMethodCall
+    fi
+    op common::Op::set_value
     true
 }
 
@@ -6961,20 +7125,6 @@ pub fn try_resolve_qualified_trait_method
     0 parts.get.unwrap = trait_name
     if trait_name.as_str store.traits.has_str ! then
         false return
-    fi
-    # Checked generic calls keep no trait name, so retain the written trait segment.
-    # Explicit type arguments already retained it, and the location covers only the member.
-    if op.type_hint.is_none then
-        if op.value common::OpValue::Identifier(written) is then
-            written.as_str common::path_name_spans = spans
-            if spans.qualifier std::Option::Some(span) is then
-                std::Option[std::String]::None trait_name.clone span.length op
-                    .location
-                    .span
-                    .offset span.offset + op.location.with_span
-                common::TypeReference store.type_references.push
-            fi
-        fi
     fi
     1 parts.get.unwrap = method_name
     trait_name.clone common::GenericType::new common::Type::Generic = trait_type
@@ -7044,40 +7194,16 @@ pub fn resolve_plain_identifier
         op.location.clone "Reserved `drop` methods cannot be called directly; use the `drop` intrinsic".to_str common::ErrorKind::InvalidScope error::CasaError::new resolve_errors.push
         return
     fi
-    if ident function.variables common::variable_list_contains then
-        ident.to_str common::OpValue::PushVar op common::Op::set_value
-        return
-    fi
-
     if ident store.has_function then
         ident.to_str common::OpValue::FnCall op common::Op::set_value
         return
     fi
 
-    if ident function.captures common::variable_list_contains then
-        ident.to_str common::OpValue::PushCapture op common::Op::set_value
-        return
-    fi
-
-    if
-        resolve_errors op.location store function ident
-        reject_root_local_capture
-    then
-        return
-    fi
-
-    if
-        ident store
-            .variables
-            .get_str
-            .is_some
-    then
-        ident.to_str common::OpValue::PushVar op common::Op::set_value
-        return
-    fi
-
     ident store.constants.get_str = const_opt
     if const_opt std::Option::Some(casa_const) is then
+        if op.value common::OpValue::Identifier(written) is then
+            written.as_str ident op.location common::SourceReference::constant store.source_references.push
+        fi
         casa_const op.resolve_constant
         return
     fi
@@ -7110,15 +7236,15 @@ pub fn resolve_plain_identifier
         return
     fi
 
-    op
-        .location
-        .file
-        .as_str ident store.format_name_for_source = source_name
     if op.value common::OpValue::Identifier(written) is then
-        f"Identifier `{written}` is not defined"
+        written.clone
     else
-        f"Identifier `{source_name}` is not defined"
-    fi = message
+        op
+            .location
+            .file
+            .as_str ident store.format_name_for_source
+    fi = source_name
+    f"Identifier `{source_name}` is not defined" = message
     if ident store.failed_constants.has_str then
         f"Constant `{source_name}` is unavailable because its declaration failed" = message
     fi
@@ -7141,7 +7267,9 @@ impl Parser {
         token:$common::Token
         names:$std::Map[std::String common::SourceBinding]
     {
-        if names token.value.as_str common::resolve_source_name std::Option::Some(resolved) is then
+        if
+            self.store.module_bindings names token.value.as_str common::resolve_source_name common::NameResolution::Resolved(resolved) is
+        then
             resolved = name
             if name.as_str "mut$" str::starts_with then
                 name.as_str 4 name.length 4 - str::substring = name
@@ -7181,7 +7309,7 @@ impl Parser {
             fi
         fi
         declaration.name.as_str module_prefix namespace_name = identity
-        self.state.diagnostics declaration.location false identity common::SourceBinding declaration.name.clone
+        self.state.diagnostics declaration.location identity common::SourceBinding::Declaration declaration.name.clone
         names set_module_source_name
     }
 
@@ -7201,13 +7329,13 @@ impl Parser {
             return
         fi
         if name names.get_str std::Option::Some(existing) is then
-            if existing.is_module then
+            if existing common::SourceBinding::Module is then
                 token.location f"Namespace `{name}` conflicts with an import alias" common::ErrorKind::DuplicateName self.state.record_error_string
             fi
             return
         fi
         name module_prefix namespace_name = identity
-        self.state.diagnostics token.location false identity common::SourceBinding token.value.clone
+        self.state.diagnostics token.location identity common::SourceBinding::Declaration token.value.clone
         names set_module_source_name
     }
 
@@ -7231,7 +7359,7 @@ impl Parser {
             return
         fi
         path.as_str self.canonical_module_prefix = identity
-        self.state.diagnostics imported.location true identity.clone common::SourceBinding alias
+        self.state.diagnostics imported.location path.clone common::SourceBinding::Module alias
         names set_module_source_name
         if
             self
@@ -7242,49 +7370,6 @@ impl Parser {
             self.state.mark_output_unusable return
         fi
         imported.location identity.as_str path.as_str self.import_module
-    }
-
-    # Keep root declarations distinct from imported names and the built-in array.
-    fn reserve_root_names
-        self:mut$Parser
-        names:mut$std::Map[std::String common::SourceBinding]
-        declarations:$std::List[grammar::DeclarationSyntax]
-    {
-        0 = index: u64
-        std::String::new = root_prefix
-        while true do
-            f"__casa_root_{index}__" = root_prefix
-            false = occupied
-            for binding in names.iter do
-                if binding.first.as_str root_prefix.as_str str::starts_with then
-                    true = occupied
-                    break
-                fi
-            done
-            if occupied ! then
-                break
-            fi
-            1 += index
-        done
-        for declaration in declarations.iter do
-            common::ARRAY_TYPE declaration.name.as_str ==
-            declaration.header std::Option::Some(grammar::DeclarationHeader::Aggregate(_)) is &&
-            = conflicts
-            for module in self.source_prefixes.iter do
-                if declaration.name.as_str module.second.as_str str::starts_with then
-                    true = conflicts
-                    break
-                fi
-            done
-            if conflicts then
-                f"{root_prefix}{declaration.name}" = identity
-                declaration.name.clone identity.clone self
-                    .store
-                    .root_names
-                    .set
-                false identity common::SourceBinding declaration.name.clone names.set
-            fi
-        done
     }
 
     # Syntax ranges include nested declarations and implementation blocks.
@@ -7499,7 +7584,12 @@ impl Parser {
             std::List[grammar::TermSyntax]::new return
         fi
         if 0 module_prefix.length == then
-            parsed.declarations names self.reserve_root_names
+            # A declaration can precede the import whose storage key it shares.
+            for name in names.keys.iter do
+                if name names.get.unwrap common::SourceBinding::Declaration is then
+                    name.as_str self.store.root_declaration_key common::SourceBinding::Declaration name.clone names.set
+                fi
+            done
         fi
         for position in parsed.references.iter do
             self
@@ -7608,7 +7698,7 @@ impl Parser {
                 .state
                 .diagnostics
                 .error_count errors_before_constant - self.state.constant_errors + = self.state.constant_errors
-            declaration.name.as_str constant_resolver.resolve_name = constant_name
+            declaration.name.as_str constant_resolver.declaration_key = constant_name
             if
                 constant_name.as_str self
                     .store
@@ -7648,7 +7738,7 @@ impl Parser {
             .constructed_headers
             .add
         if declaration.public_token.is_some then
-            declaration.name.as_str resolver.resolve_name = name
+            declaration.name.as_str resolver.declaration_key = name
             name.as_str self
                 .store
                 .module_private_symbols
@@ -7888,15 +7978,16 @@ impl Parser {
             .get
             .unwrap = token
         if name.brace std::Option::Some(brace) is then
-            token.value.as_str resolver.resolve_name = target
-            if
-                target.as_str self
-                    .store
-                    .structs
-                    .has_str
-            then
-                ops scope brace name.token resolver self.lower_struct_literal
-                true return
+            if token.value.as_str resolver.resolve_name common::NameResolution::Resolved(target) is then
+                if
+                    target.as_str self
+                        .store
+                        .structs
+                        .has_str
+                then
+                    ops scope brace name.token resolver self.lower_struct_literal
+                    true return
+                fi
             fi
         fi
         if name.check std::Option::Some(check) is then
