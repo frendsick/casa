@@ -17,6 +17,28 @@ def decode_specialization(symbol):
     return re.sub(r"\.(\d+)\.", lambda match: chr(int(match[1])), encoded)
 
 
+def test_distinct_symbols(compiler, root):
+    source = root / "symbols.casa"
+    source.write_text('''struct Thing { values:array[i64 1] }
+impl Thing {
+    pub fn say self:$Thing { "method" print }
+    pub fn drop self:mut$Thing { "drop" print }
+}
+fn Thing__say { "named" print }
+fn __drop_Thing { "value" print }
+fn __drop_fn { "closure" print }
+[1] Thing = owner
+owner.say &Thing__say exec
+move { owner.say } drop
+__drop_Thing __drop_fn
+''')
+    binary = root / "symbols"
+    run(compiler, str(source), "-o", str(binary), "--keep-asm")
+    assert run(str(binary)) == "methodnameddropvalueclosure"
+    run(compiler, str(source), "-o", str(root / "again"), "--keep-asm")
+    assert (root / "symbols.s").read_bytes() == (root / "again.s").read_bytes()
+
+
 def test_traceability(compiler, root):
     module = root / 'module "quoted" \\ café.casa'
     module.write_text('''pub fn identity [T] value:T -> T { value }
@@ -98,4 +120,6 @@ true sample::identity print
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="casa source traceability ") as temporary:
-        test_traceability(str(Path(sys.argv[1]).resolve()), Path(temporary))
+        compiler = str(Path(sys.argv[1]).resolve())
+        test_traceability(compiler, Path(temporary))
+        test_distinct_symbols(compiler, Path(temporary))
