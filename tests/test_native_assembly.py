@@ -2,12 +2,35 @@
 """Check assembly preservation, cleanup, and overlapping native driver calls."""
 import json
 from pathlib import Path
+import re
 import resource
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def test_failure_labels(compiler, root):
+    source = root / "labels.casa"
+    source.write_text("fn identity value:i64 -> i64 { value }\n"
+                      "fn both value:i64 -> i64 { value 1 + &identity exec 2 + &identity exec }\n"
+                      "1 both 1 + &identity exec print")
+    output = root / "labels"
+    subprocess.run([compiler, str(source), "-o", str(output), "--keep-asm"],
+                   check=True, timeout=30)
+    assembly = output.with_suffix(".s").read_text()
+    for symbol, count in (("fn_identity", 0), ("_start", 1), ("fn_both", 2)):
+        body = assembly.split(f"{symbol}:\n", 1)[1].split(".cfi_endproc", 1)[0]
+        frame = body.split(".cfi_startproc", 1)[1]
+        for prefix, handler in (("arithmetic_error", "arithmetic_error"),
+                                ("env_overflow", "env_stack_overflow")):
+            jumps = re.findall(rf"j\w+ (\.L{prefix}_\d+)", frame)
+            assert len(jumps) == count, frame
+            assert frame.count(f"call {handler}\n") == int(count > 0), frame
+            if count:
+                assert len(set(jumps)) == 1, frame
+                assert re.search(rf"{re.escape(jumps[0])}:\s+call {handler}\n", frame), frame
 
 
 def test_preservation(compiler, root):
@@ -168,6 +191,7 @@ def main(compiler):
     compiler = str(Path(compiler).resolve())
     with tempfile.TemporaryDirectory(prefix="casa native assembly ") as temporary:
         root = Path(temporary)
+        test_failure_labels(compiler, root)
         test_preservation(compiler, root)
         test_write_errors(compiler, root)
         test_concurrent_builds(compiler, root)
