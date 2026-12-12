@@ -102,13 +102,17 @@ Assembly includes ELF function types and sizes, plus DWARF line tables from
 `--keep-asm`. For example, `addr2line -e program 0xADDRESS` resolves an instruction
 address, and `objdump -d -l program` displays source lines with disassembly.
 
+Casa function symbols start with `fn_` and static closure records start with
+`closure_`. Both use the same encoding of the function's identity. ASCII
+letters, digits, and underscores remain unchanged. Other characters use
+`.DECIMAL.`, where `DECIMAL` is the Unicode code point. For example,
+`Thing::say` becomes `fn_Thing.58..58.say` and `Thing__say` becomes
+`fn_Thing__say`. If either symbol would conflict with a called extern function,
+the backend adds `.internal_` after both prefixes and keeps the extern name.
+
 Specialized function symbols start with `fn_.specialized_` and encode the complete
 semantic identity, including the declaration name and type and constant bindings.
-ASCII letters, digits, and underscores remain unchanged. Other characters use
-`.DECIMAL.`, where `DECIMAL` is the Unicode code point. For example, `T=3:i64`
-becomes `T.61.3.58.i64`. This encoding is reversible and distinguishes binding
-names and values that produce the same text under ordinary punctuation
-replacement.
+For example, `T=3:i64` becomes `T.61.3.58.i64`. This encoding is reversible.
 
 The backend borrows the compilation's source store to convert byte offsets to
 one-based lines and byte columns. File numbers follow deterministic first-use

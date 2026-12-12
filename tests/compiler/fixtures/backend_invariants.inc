@@ -40,13 +40,13 @@ fn test_invalid_static_references {
     "missing pool reference prevents publication" selector.finish.is_error test::assert_true
 }
 
-pub fn test_sanitize_name {
-    "sanitize_name" test::test_start
-    "simple name" "foo" "foo" sanitize_name.as_str test::assert_str_eq
-    "double colon" "Foo__bar" "Foo::bar" sanitize_name.as_str test::assert_str_eq
-    "multiple" "A__B__C" "A::B::C" sanitize_name.as_str test::assert_str_eq
-    "no colons" "hello_world" "hello_world" sanitize_name.as_str test::assert_str_eq
-    "single colon preserved" "a:b" "a:b" sanitize_name.as_str test::assert_str_eq
+pub fn test_encode_function_name {
+    "encode_function_name" test::test_start
+    "simple name" "foo" "foo" encode_function_name.as_str test::assert_str_eq
+    "method" "Foo.58..58.bar" "Foo::bar" encode_function_name.as_str test::assert_str_eq
+    "multiple" "A.58..58.B.58..58.C" "A::B::C" encode_function_name.as_str test::assert_str_eq
+    "free function" "Foo__bar" "Foo__bar" encode_function_name.as_str test::assert_str_eq
+    "single colon" "a.58.b" "a:b" encode_function_name.as_str test::assert_str_eq
     lexer::SourceStore::new = sources
     sources Emitter::new = selector
     "space" selector.register_function
@@ -77,7 +77,7 @@ pub fn test_escape_string {
     "NUL before octal digit" "\\0001" nul_then_digit.as_str
     escape_string.as_str test::assert_str_eq
 }
-test_sanitize_name
+test_encode_function_name
 test_escape_string
 test_invalid_machine_references
 test_invalid_static_references
