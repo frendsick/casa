@@ -2302,13 +2302,14 @@ impl OwnershipChecker {
         fi
     }
 
-    pub fn report_moved_owner
+    pub fn report_moved_binding
         self:$OwnershipChecker
         diagnostics:mut$error::Diagnostics
         location:$common::Location
         name:$str
+        kind:str
     {
-        location.clone f"Owner `{name}` was already moved" common::ErrorKind::InvalidVariable
+        location.clone f"{kind} `{name}` was already moved" common::ErrorKind::InvalidVariable
         error::CasaError::new = diagnostic
         if name self.move_locations.get_str std::Option::Some(moved_at) is then
             moved_at.clone f"`{name}` moved here" error::CasaNote diagnostic.notes.push
@@ -4522,19 +4523,18 @@ impl TypeChecker {
             }
             std::Option::None => {}
         end
-        if type_value.is_borrow ! then
-            if function_opt type_value self.type_is_duplicable ! then
-                # A reported use pushes an unbound value so the consuming
-                # operation does not report the same use again.
-                if name.as_str self.ownership.owner_is_moved then
-                    name.as_str op.location self.diagnostics self.ownership.report_moved_owner
-                else
-                    name.to_str std::Option::Some = binding
-                    op.id std::Option::Some = source
-                fi
-            elif type_value self.uses_copy_storage then
+        if function_opt type_value self.type_is_duplicable ! then
+            # A reported use pushes an unbound value so the consuming
+            # operation does not report the same use again.
+            if name.as_str self.ownership.owner_is_moved then
+                if type_value.is_exclusive_borrow then "Exclusive borrow" else "Owner" fi = kind
+                kind name.as_str op.location self.diagnostics self.ownership.report_moved_binding
+            elif type_value.is_borrow ! then
+                name.to_str std::Option::Some = binding
                 op.id std::Option::Some = source
             fi
+        elif type_value self.uses_copy_storage then
+            op.id std::Option::Some = source
         fi
         name Place::new std::Option::Some = place
         ValueOrigins::new = origins
@@ -4739,7 +4739,8 @@ impl TypeChecker {
         fi
         if value.binding std::Option::Some(name) is then
             if name.as_str self.ownership.owner_is_moved then
-                name.as_str self.current_location.clone self.diagnostics self.ownership.report_moved_owner
+                "Owner" name.as_str self.current_location.clone self.diagnostics
+                self.ownership.report_moved_binding
                 return
             fi
             if
@@ -4762,7 +4763,8 @@ impl TypeChecker {
     pub fn release_value self:mut$TypeChecker value:$TypedValue {
         if value.binding std::Option::Some(name) is then
             if name.as_str self.ownership.owner_is_moved then
-                name.as_str self.current_location.clone self.diagnostics self.ownership.report_moved_owner
+                "Owner" name.as_str self.current_location.clone self.diagnostics
+                self.ownership.report_moved_binding
             fi
         fi
     }
@@ -8813,6 +8815,70 @@ impl TypeChecker {
         fi
     }
 
+    # Pending reads of the same binding can reborrow for consecutive calls,
+    # but a move would leave the earlier read holding the same exclusive borrow.
+    fn find_pending_read self:$TypeChecker source:$TypedValue -> std::Option[LoanConflict] {
+        for
+            pending in self
+                .stack
+                .values
+                .iter
+        do
+            if pending source.same_place pending.origins.live source.origins.live origins_equal && then
+                std::Option[Origin]::None pending self.ownership.make_stacked_loan_conflict
+                std::Option::Some return
+            fi
+        done
+        std::Option[LoanConflict]::None
+    }
+
+    fn expect_assignment_value self:mut$TypeChecker expected:$common::Type target:$str {
+        if
+            expected.is_exclusive_borrow ! self
+                .stack
+                .values
+                .is_empty ||
+        then
+            expected self.expect_type
+            return
+        fi
+
+        expected.clone std::Option::Some self.materialize_pending_lambda
+        self.stack_pop_value = source
+        self.diagnostics.error_count = errors_before
+        self
+            .stack
+            .values
+            .length source.get_borrow_places expected self.report_argument_loan_conflict
+        source expected self.expect_value_type
+        # A for loop stores a borrowed iterator in a temporary for repeated next calls.
+        if errors_before self.diagnostics.error_count != target self.scope.is_temporary || then
+            return
+        fi
+
+        # A field projection lends through its receiver. Only a named exclusive
+        # borrow transfers its binding to the destination.
+        if source.capability ValueCapability::Exclusive is ! then
+            return
+        fi
+        source self.find_pending_read = pending_read
+        if source.place std::Option::Some(place) is else
+            return
+        fi
+        if place.fields.is_empty ! place.binding.as_str self.ownership.owner_is_moved || then
+            return
+        fi
+        if pending_read std::Option::Some(conflict) is then
+            conflict f"Cannot move `{place.binding}` while it is borrowed" self.report_loan_conflict
+            return
+        fi
+        place.binding.as_str self.current_location self.ownership.record_owner_move
+        place.binding.as_str self
+            .ownership
+            .binding_loans
+            .delete_str
+    }
+
     pub fn check_assignment
         self:mut$TypeChecker
         op:mut$common::Op
@@ -8966,9 +9032,6 @@ impl TypeChecker {
                     .get
                     .unwrap = source
                 source.place self.ownership.canonical_storage = assigned_storage
-                if effective_type.is_exclusive_borrow then
-                    index source.get_borrow_places effective_type self.report_argument_loan_conflict
-                fi
             fi
 
             std::Option[u64]::None = local_index
@@ -9034,7 +9097,7 @@ impl TypeChecker {
                 fi
                 is_parameter_initialization function_opt effective_type op.id var_name.as_str
                 self.collect_assignment_origins = origins
-                effective_type self.expect_type
+                var_name.as_str effective_type self.expect_assignment_value
                 assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
                 if is_global ! then
                     var_name.as_str self.ownership.mark_owner_available
@@ -9064,7 +9127,7 @@ impl TypeChecker {
                 unified_local.clone var_name.as_str self.scope.set_type drop
                 is_parameter_initialization function_opt effective_type op.id var_name.as_str
                 self.collect_assignment_origins = origins
-                effective_type self.expect_type
+                var_name.as_str effective_type self.expect_assignment_value
                 assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
                 if is_global ! then
                     var_name.as_str self.ownership.mark_owner_available
@@ -9094,7 +9157,7 @@ impl TypeChecker {
                 is_parameter_initialization function_opt effective_type op.id var_name.as_str
                 self.collect_assignment_origins = origins
                 function_opt origins var_name.as_str self.check_capture_store
-                effective_type self.expect_type
+                var_name.as_str effective_type self.expect_assignment_value
                 assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
                 var_name.as_str self.ownership.mark_owner_available
                 unified_capture drop
@@ -9110,7 +9173,7 @@ impl TypeChecker {
                 "global" effective_type global_var op self.unify_variable_assignment
                 is_parameter_initialization function_opt effective_type op.id var_name.as_str
                 self.collect_assignment_origins = origins
-                effective_type self.expect_type
+                var_name.as_str effective_type self.expect_assignment_value
                 assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
                 if is_global ! global_var.origin common::StorageOrigin::Temporary is || then
                     var_name.as_str self.ownership.mark_owner_available
@@ -9127,7 +9190,7 @@ impl TypeChecker {
             fi
             is_parameter_initialization function_opt effective_type op.id var_name.as_str
             self.collect_assignment_origins = origins
-            effective_type self.expect_type
+            var_name.as_str effective_type self.expect_assignment_value
             assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
             if is_global ! then
                 var_name.as_str self.ownership.mark_owner_available
