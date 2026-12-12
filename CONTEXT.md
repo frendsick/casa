@@ -180,7 +180,10 @@ _Avoid_: Raw type, unparameterized generic
 
 **Unresolved type variable**:
 A `Type::TypeVar` node in the **Type AST** that has not yet been bound to a concrete type during type inference. The type unifier treats types containing unresolved type variables as flexible. Fully resolved types must match structurally.
-_Avoid_: Unknown type, type placeholder (which means `TYPE_UNKNOWN_T`)
+_Avoid_: Unknown type, type placeholder
+
+**Type placeholder**:
+A `Type::Placeholder` represents an input or value whose type the checker must infer, or a value supplied during error recovery. Both `Type::Placeholder` and `Type::Unknown` match any type during unification. The compiler uses `Type::Unknown` for declarations without an assigned type and for invalid source types. A stack underflow produces `Type::Missing`, which does not match arbitrary types.
 
 **Extern struct**:
 An aggregate declared with `extern struct` whose field order, alignment, padding,
