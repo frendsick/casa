@@ -44,6 +44,41 @@ enum CallOriginMode derives std::Copy {
     ContainedExclusive
 }
 
+# Execution removes the callable before applying its effect. The operation
+# still determines how to check the arguments and propagate stored borrows.
+enum StackOperation {
+    Call($str common::FunctionRole)
+    DeferredMethod($str)
+    Exec
+    FunctionReference
+    Primitive
+}
+
+impl StackOperation {
+    fn diagnostic_name self:$StackOperation -> std::Option[std::String] {
+        self match
+            StackOperation::Call(name _) => name.to_str std::Option::Some
+            StackOperation::DeferredMethod(name) => name.to_str std::Option::Some
+            StackOperation::Exec => "exec".to_str std::Option::Some
+            StackOperation::FunctionReference | StackOperation::Primitive => std::Option[std::String]::None
+        end
+    }
+
+    fn needs_mutable_origins self:$StackOperation checks:$SemanticChecks -> bool {
+        self match
+            StackOperation::Call(name _) => {
+                if name checks.functions.get_str std::Option::Some(FunctionWork::Reserved(_)) is then
+                    false return
+                fi
+                name checks.return_summaries.has_str !
+            }
+            StackOperation::DeferredMethod(_) | StackOperation::Primitive => true
+            # Execution handles target summaries and capture origins separately.
+            StackOperation::Exec | StackOperation::FunctionReference => false
+        end
+    }
+}
+
 enum CallStackLayout derives std::Copy {
     ArgumentsOnly
     CallableOnTop
@@ -5454,7 +5489,7 @@ impl TypeChecker {
         self:mut$TypeChecker
         first:$CallBorrowOperand
         second:$CallBorrowOperand
-        operation:$str
+        operation:$StackOperation
     {
         if second.typ.is_borrow ! then
             return
@@ -5486,11 +5521,8 @@ impl TypeChecker {
                         .name
                         .as_str != &&
                 then
-                    self
-                        .current_location
-                        .file
-                        .as_str operation self.store.format_name_for_source = source_operation
-                    if "" source_operation.as_str != then
+                    if operation.diagnostic_name std::Option::Some(name) is then
+                        name.as_str self.format_source_name = source_operation
                         f"{message} for parameters `{first.parameter.name}` and `{second.parameter.name}` of `{source_operation}`"
                     else
                         f"{message} for parameters `{first.parameter.name}` and `{second.parameter.name}`"
@@ -5505,7 +5537,7 @@ impl TypeChecker {
         self:mut$TypeChecker
         effect:$common::StackEffect
         bindings:mut$std::Map[std::String common::Type]
-        operation:$str
+        operation:$StackOperation
     {
         if 2 effect.parameters.length > then
             return
@@ -5890,14 +5922,7 @@ impl TypeChecker {
 
     # Reject an out-of-range constant index before the program runs (ADR-0152).
     # A runtime index returns None when it is out of range in `array::get`.
-    pub fn check_constant_array_index
-        self:mut$TypeChecker
-        stack_effect:$common::StackEffect
-        function_name:$str
-    {
-        if common::ARRAY_GET_FUNCTION function_name != then
-            return
-        fi
+    fn check_constant_array_index self:mut$TypeChecker stack_effect:$common::StackEffect {
         if 2 stack_effect.parameters.length != then
             return
         fi
@@ -6354,13 +6379,13 @@ impl TypeChecker {
 
     fn set_parameter_context
         self:mut$TypeChecker
-        operation:$str
+        operation:$StackOperation
         parameter:$common::Parameter
         index:u64
     {
-        if "" operation != then
+        if operation.diagnostic_name std::Option::Some(name) is then
             ParameterContext {
-                operation: operation.to_str
+                operation: name
                 name: parameter.name.clone
                 index: index
                 file: self
@@ -6817,22 +6842,25 @@ impl TypeChecker {
         done
     }
 
-    pub fn apply_stack_effect
+    fn apply_stack_effect
         self:mut$TypeChecker
         effect:$common::StackEffect
-        name:$str
+        operation:$StackOperation
         return_hint:std::Option[common::Type]
         function_opt:mut$std::Option[common::Function]
     {
-        name effect self.check_constant_array_index
+        if operation StackOperation::Call(_ common::FunctionRole::ArrayGet) is then
+            effect self.check_constant_array_index
+        fi
         std::Option[std::String]::None = field
         std::Option[Place]::None = projected_place
         ValueCapability::Shared = receiver_capability
         if
+            operation StackOperation::Call(name _) is
             0 self
                 .stack
                 .values
-                .length !=
+                .length != &&
         then
             self
                 .stack
@@ -6918,7 +6946,7 @@ impl TypeChecker {
             fi = exclusive_mode
             shared_mode bindings effect self.collect_call_origins = shared_origins
             exclusive_mode bindings effect self.collect_call_origins = exclusive_origins
-            name bindings effect self.check_call_borrow_conflicts
+            operation bindings effect self.check_call_borrow_conflicts
             bindings effect self.check_live_borrow_conflicts
         elif returns_borrow then
             CallOriginMode::Shared bindings effect self.collect_call_origins = shared_origins
@@ -6939,23 +6967,8 @@ impl TypeChecker {
             type_variables: type_variable_origins
             type_variable_cleanup: type_variable_cleanup_origins
         } = return_origin_sources
-        ValueOrigins::new = no_extra_origins
-        false = recursive_call
-        if
-            name self
-                .checks
-                .functions
-                .get_str std::Option::Some(work) is
-        then
-            work FunctionWork::Reserved is = recursive_call
-        fi
-        if
-            name self
-                .checks
-                .return_summaries
-                .has_str ! recursive_call ! && name "exec" != &&
-        then
-            function_opt no_extra_origins bindings effect self.retain_mutable_call_origins
+        if self.checks operation.needs_mutable_origins then
+            function_opt ValueOrigins::new bindings effect self.retain_mutable_call_origins
         fi
         # Simple case: no type or constant parameters
         if has_generic_parameters ! then
@@ -6964,7 +6977,7 @@ impl TypeChecker {
                     .parameters
                     .get
                     .unwrap = parameter
-                index parameter name self.set_parameter_context
+                index parameter operation self.set_parameter_context
                 parameter.typ self.expect_type
             done
             ExpectationContext::None = self.current_expect_ctx
@@ -7012,7 +7025,7 @@ impl TypeChecker {
                 .parameters
                 .get
                 .unwrap = parameter
-            index parameter name self.set_parameter_context
+            index parameter operation self.set_parameter_context
 
             if bindings parameter self.bind_borrow_parameter then
                 1 += index
@@ -7606,13 +7619,13 @@ impl TypeChecker {
         type1_t type2_t borrowed_comparison_effect = comparison_effect
         if semantics.into_method std::Option::Some(method) is then
             method.stack_effect.clone = comparison_effect
-            if method.function_name.as_str self.store.get_function std::Option::Some(checked_function) is then
-                checked_function.stack_effect.clone = comparison_effect
+            if method.dispatch.get_function_name std::Option::Some(name) is then
+                if name.as_str self.store.get_function std::Option::Some(checked_function) is then
+                    checked_function.stack_effect.clone = comparison_effect
+                fi
             fi
-            method.method_name.clone
-        else
-            cmp_value rules::comparison_method_name.to_str
-        fi = method_name
+        fi
+        cmp_value rules::comparison_method_name.to_str = method_name
         function_opt emitted_ops op comparison_effect value1 value2
         self.prepare_comparison_values
         method_name.clone trait_type false common::QualifiedMethod
@@ -8175,7 +8188,7 @@ impl TypeChecker {
                 done
             fi
             0 effect self.record_scalar_arguments
-            function_opt std::Option[common::Type]::None "" effect
+            function_opt std::Option[common::Type]::None StackOperation::Primitive effect
             self.apply_stack_effect
         fi
     }
@@ -8995,11 +9008,10 @@ impl TypeChecker {
         semantics self.record_decision_dependencies
         if semantics.into_method std::Option::Some(method) is then
             method.stack_effect.clone = effect
-            method.method_name.clone = method_name
-            method.trait_type.clone = trait_type
-            receiver method.method_name.as_str receiver_capability effect
+            method.dispatch.clone_trait_type = trait_type
+            receiver call.method_name.as_str receiver_capability effect
             self.check_method_receiver_capability drop
-            method.method_name.as_str receiver.make_method_key = method_key
+            call.method_name.as_str receiver.make_method_key = method_key
             if
                 0 effect.type_vars.length !=
                 0 effect
@@ -9010,10 +9022,10 @@ impl TypeChecker {
                 = op.call_bindings
             fi
             function_opt emitted_ops op 0 effect self.bind_borrowed_temporaries
-            function_opt std::Option[common::Type]::None method_key.as_str
+            function_opt std::Option[common::Type]::None method_key.as_str StackOperation::DeferredMethod
             effect self.apply_stack_effect
             # Associated methods can take an argument whose type differs from the dispatch receiver.
-            effect trait_type call.receiver.clone method_name common::DeferredTraitCall::new
+            effect trait_type call.receiver.clone call.method_name.clone common::DeferredTraitCall::new
             common::OpValue::TraitMethodCall op common::Op::set_value
         else
             op.location f"No implementation of trait method `{call.method_name}` exists for `{call.receiver self.format_source_type}`"
@@ -9033,7 +9045,7 @@ impl TypeChecker {
             if semantics.into_method std::Option::Some(method) is then
                 method.stack_effect.clone = effect
                 effect common::stack_effect_to_function_type self.stack_push_type
-                effect method.trait_type.clone call.receiver.clone method.method_name.clone
+                effect method.dispatch.clone_trait_type call.receiver.clone call.method_name.clone
                 common::DeferredTraitCall::new common::OpValue::TraitMethodRef op common::Op::set_value
                 return
             fi
@@ -9906,10 +9918,12 @@ fn type_has_trait_shape
             store receiver trait_type method.name.as_str rules::resolve_qualified_method_semantics
             = semantics_opt
             if semantics_opt std::Option::Some(method_semantics) is then
-                if method_semantics.kind rules::MethodSemanticsKind::DefaultMethod is then
+                if method_semantics.dispatch rules::MethodDispatch::DefaultMethod is then
                     continue
                 fi
-                false checks diagnostics store method_semantics.function_name.as_str ensure_checked_function = fn_opt
+                if method_semantics.dispatch rules::MethodDispatch::Function(name _) is then
+                    false checks diagnostics store name.as_str ensure_checked_function = fn_opt
+                fi
             fi
             if fn_opt std::Option::Some(function) is else
                 # Default methods (with a body) don't require a concrete implementation
@@ -10126,8 +10140,7 @@ pub fn method_diff_bind_for_bound
     for trait_method in trait_def.methods.iter do
         store std::Option[common::Function]::None concrete trait_method.name.as_str rules::resolve_method_semantics
         = method_opt
-        if method_opt std::Option::Some(method_semantics) is then
-            method_semantics.function_name = function_name: $std::String
+        if method_opt rules::get_resolved_function_name std::Option::Some(function_name) is then
             if function_name.as_str store.get_function std::Option::Some(concrete_fn) is then
                 concrete trait_method.stack_effect common::resolve_trait_stack_effect
                 = trait_resolved
@@ -11283,6 +11296,7 @@ impl TypeChecker {
             return
         fi
         function.is_non_returning = is_non_returning
+        function.role = role
         function.into_parts = is_unsafe = signature
         signature.get = effect
         if is_unsafe then
@@ -11302,7 +11316,7 @@ impl TypeChecker {
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
         CallStackLayout::ArgumentsOnly bound_effect fn_name self.add_stack_aware_call
         = return_summary
-        function_opt op.type_hint.clone fn_name effect
+        function_opt op.type_hint.clone role fn_name StackOperation::Call effect
         self.apply_stack_effect
         function_opt return_summary self.apply_call_return_summary
         return_summary.callables self.stack.set_return_callables
@@ -11418,7 +11432,7 @@ impl TypeChecker {
             function_opt function_value self.retain_callable_capture_writes
             function_opt effect self.retain_callable_argument_writes
         fi
-        function_opt std::Option[common::Type]::None "exec"
+        function_opt std::Option[common::Type]::None StackOperation::Exec
         effect self.apply_stack_effect
         if precise_callable then
             function_opt executable_summary self.apply_call_return_summary
@@ -11540,7 +11554,7 @@ impl TypeChecker {
             function_opt push_name effect op self.specialize_function_reference = effect
         fi
         effect rules::make_function_reference_stack_effect = reference_effect
-        function_opt std::Option[common::Type]::None ""
+        function_opt std::Option[common::Type]::None StackOperation::FunctionReference
         reference_effect self.apply_stack_effect
         self
             .stack
@@ -12843,17 +12857,18 @@ pub fn get_default_trait_specialization_parts
 }
 
 pub fn instantiate_default_trait_method
-    semantics:rules::MethodSemantics
+    target:$rules::DefaultMethod
     receiver:$common::Type
     store:mut$common::SymbolStore
     diagnostics:mut$error::Diagnostics
     checks:mut$SemanticChecks
 -> std::Option[std::String] {
-    semantics.function_name.clone = receiver_key
-    if receiver_key.as_str store.has_function then
-        receiver_key.clone std::Option::Some return
+    target.function_name = synth_fn_name: $std::String
+    if synth_fn_name.as_str store.has_function then
+        synth_fn_name.clone std::Option::Some return
     fi
-    store semantics.method_name.as_str semantics.trait_name.as_str get_default_trait_specialization_parts
+    target.trait_type.match_base = trait_name
+    store target.method_name.as_str trait_name.as_str get_default_trait_specialization_parts
     = declared_methods = type_params = default_method_opt
     if default_method_opt std::Option::None is then
         std::Option[std::String]::None return
@@ -12861,33 +12876,19 @@ pub fn instantiate_default_trait_method
     default_method_opt.unwrap = default_method
 
     # Check that receiver implements all abstract methods
-    std::List[common::Type]::new = required_trait_arguments
-    for type_parameter in type_params.iter do
-        type_parameter.clone common::Type::TypeVar required_trait_arguments.push
-    done
-    required_trait_arguments semantics.trait_name.clone common::GenericType::with_params common::Type::Generic
-    = required_trait_type
-    if semantics.trait_type std::Option::Some(resolved_trait_type) is then
-        resolved_trait_type.clone = required_trait_type
-    fi
-    if store required_trait_type receiver rules::type_has_semantic_trait_shape ! then
+    if store target.trait_type receiver rules::type_has_semantic_trait_shape ! then
         std::Option[std::String]::None return
     fi
-
-    # Determine function name and whether to use generic or concrete form
     receiver.base = fn_base_opt
-    semantics.function_name = synth_fn_name: $std::String
 
     # Bind trait arguments before specializing the receiver and default body.
     std::Map[std::String common::Type]::new = trait_subs
     receiver.clone = default_self_type
     common::empty_stack_effect = resolved_stack_effect
-    if semantics.trait_type std::Option::Some(resolved_trait_type) is then
-        if resolved_trait_type.type_params std::Option::Some(trait_args) is then
-            for pair in trait_args.iter type_params.list_iter.zip do
-                pair.second.clone pair.first.clone trait_subs.set
-            done
-        fi
+    if target.trait_type.type_params std::Option::Some(trait_args) is then
+        for pair in trait_args.iter type_params.list_iter.zip do
+            pair.second.clone pair.first.clone trait_subs.set
+        done
     fi
     if fn_base_opt.is_none then
         trait_subs diagnostics store receiver type_params declared_methods checks.infer_default_trait_arguments = trait_subs
@@ -13028,25 +13029,6 @@ impl DefaultSpecializer {
 
         declaration self.store.set_generated_recipe
         name = call.name
-    }
-}
-
-impl TypeChecker {
-    pub fn apply_trait_bound_method_semantics
-        self:mut$TypeChecker
-        semantics:rules::MethodSemantics
-        receiver:$common::Type
-        op:mut$common::Op
-        emitted_ops:mut$std::List[common::Op]
-        function_opt:mut$std::Option[common::Function]
-    {
-        semantics.method_name.as_str receiver.make_method_key = method_key
-        semantics.stack_effect.clone = effect
-        function_opt emitted_ops op 0 effect self.bind_borrowed_temporaries
-        function_opt std::Option[common::Type]::None method_key.as_str
-        effect self.apply_stack_effect
-        effect semantics.trait_type.clone receiver.clone semantics.method_name.clone
-        common::DeferredTraitCall::new common::OpValue::TraitMethodCall op common::Op::set_value
     }
 }
 
@@ -13232,23 +13214,22 @@ impl TypeChecker {
             op.location method_name.as_str receiver self.report_unresolved_method
             return
         fi
-        method_semantics.kind = method_kind
         receiver method_name.as_str receiver_capability method_semantics.stack_effect
-        self.check_method_receiver_capability = receiver_recovered
-        if method_kind rules::MethodSemanticsKind::TraitBound is then
-            function_opt emitted_ops op receiver method_semantics
-            self.apply_trait_bound_method_semantics
-            return
-        fi
-        CallStackLayout::ArgumentsOnly method_semantics.stack_effect
-        self.bind_stack_callable_arguments
-        = method_argument_callables
-        std::List[std::Set[CallableTarget]]::new = method_return_callables
-        CallReturnSummary::new = method_return_summary
-        method_semantics.function_name.clone = fn_name
-        if method_kind rules::MethodSemanticsKind::Function is then
-            fn_name.as_str self.add_symbol_dependency
-        fi
+        self.check_method_receiver_capability drop
+        method_semantics.dispatch match
+            rules::MethodDispatch::TraitBound(trait_type) => {
+                method_name.as_str receiver.make_method_key = method_key
+                method_semantics.stack_effect.clone = effect
+                function_opt emitted_ops op 0 effect self.bind_borrowed_temporaries
+                function_opt std::Option[common::Type]::None method_key.as_str StackOperation::DeferredMethod
+                effect self.apply_stack_effect
+                effect trait_type.clone std::Option::Some receiver.clone method_name
+                common::DeferredTraitCall::new common::OpValue::TraitMethodCall op common::Op::set_value
+                return
+            }
+            rules::MethodDispatch::Function(name _) => name.clone
+            rules::MethodDispatch::DefaultMethod(target) => target.function_name.clone
+        end = fn_name
         if
             op
                 .location
@@ -13260,12 +13241,12 @@ impl TypeChecker {
             common::ErrorKind::InvalidScope self.diagnostics.record_error_string
             return
         fi
-        if method_kind rules::MethodSemanticsKind::DefaultMethod is then
-            method_argument_callables receiver_target method_semantics
+        if method_semantics.dispatch rules::MethodDispatch::DefaultMethod(target) is then
+            CallStackLayout::ArgumentsOnly method_semantics.stack_effect
+            self.bind_stack_callable_arguments = method_argument_callables
+            method_argument_callables receiver_target method_semantics.stack_effect target
             self.add_default_method_dependency
-            method_argument_callables method_semantics
-            self.collect_default_method_return_callables = method_return_callables
-            self.checks self.diagnostics self.store receiver_target method_semantics
+            self.checks self.diagnostics self.store receiver_target target
             instantiate_default_trait_method = default_inst_opt
             if default_inst_opt std::Option::Some(default_name) is then
                 default_name.clone = fn_name
@@ -13278,6 +13259,7 @@ impl TypeChecker {
             return
         fi
         function.is_non_returning = is_non_returning
+        function.role = role
         function.into_parts = is_unsafe = signature
         signature.get = effect
         if is_unsafe then
@@ -13293,20 +13275,12 @@ impl TypeChecker {
         fi
         op.call_bindings effect common::apply_type_subs_to_stack_effect = bound_effect
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
-        if
-            method_kind rules::MethodSemanticsKind::Function is
-            method_kind rules::MethodSemanticsKind::DefaultMethod is ||
-        then
-            CallStackLayout::ArgumentsOnly bound_effect fn_name.as_str
-            self.add_stack_aware_call
-            = method_return_summary
-            method_return_summary.callables.clone
-            = method_return_callables
-        fi
-        function_opt op.type_hint.clone fn_name.as_str effect
+        CallStackLayout::ArgumentsOnly bound_effect fn_name.as_str self.add_stack_aware_call
+        = method_return_summary
+        function_opt op.type_hint.clone role fn_name.as_str StackOperation::Call effect
         self.apply_stack_effect
         function_opt method_return_summary self.apply_call_return_summary
-        method_return_callables self.stack.set_return_callables
+        method_return_summary.callables self.stack.set_return_callables
         receiver_capability fn_name.as_str self.mark_struct_getter_borrow
         function_opt emitted_ops op effect receiver_capability fn_name.as_str
         self.bind_struct_getter_receiver
@@ -13441,6 +13415,7 @@ impl CompletedFunction {
 }
 
 pub struct CheckedFunction derives std::Clone {
+    role:             common::FunctionRole
     signature:        std::Shared[common::StackEffect]
     is_unsafe:        bool
     is_non_returning: bool
@@ -13457,7 +13432,7 @@ impl CheckedFunction {
 }
 
 fn checked_function_summary function:$common::Function -> CheckedFunction {
-    CheckedFunction { signature: function.stack_effect.clone std::Shared[common::StackEffect]::new is_unsafe: function.is_unsafe is_non_returning: function.is_non_returning }
+    CheckedFunction { role: function.role signature: function.stack_effect.clone std::Shared[common::StackEffect]::new is_unsafe: function.is_unsafe is_non_returning: function.is_non_returning }
 }
 
 fn mark_recursive_cycle
@@ -14330,14 +14305,16 @@ impl TypeChecker {
 
     fn add_default_method_dependency
         self:mut$TypeChecker
-        method:$rules::MethodSemantics
+        method:$rules::DefaultMethod
+        effect:$common::StackEffect
         receiver:$common::Type
         argument_callables:$std::List[std::Set[CallableTarget]]
     {
-        method.trait_name.as_str self.add_symbol_dependency
+        method.trait_type.match_base = trait_name
+        trait_name.as_str self.add_symbol_dependency
         std::List[std::String]::new = implementations
         if
-            method.trait_name.as_str self
+            trait_name.as_str self
                 .store
                 .traits
                 .get_str std::Option::Some(casa_trait) is
@@ -14350,55 +14327,11 @@ impl TypeChecker {
             implementation.as_str self.add_symbol_dependency
         done
         argument_callables.clone
-        method.stack_effect.clone
+        effect.clone
         method.method_name.clone
-        method.trait_name.clone
+        trait_name
         SemanticDefaultMethodCall
         SemanticDependency::DefaultMethodCall self.ordered_facts.push
-    }
-
-    fn collect_default_method_return_callables
-        self:mut$TypeChecker
-        method:$rules::MethodSemantics
-        argument_callables:$std::List[std::Set[CallableTarget]]
-    -> std::List[std::Set[CallableTarget]] {
-        false = returns_callable
-        for
-            return_type in method
-                .stack_effect
-                .return_types
-                .iter
-        do
-            if return_type common::Type::Function is then
-                true = returns_callable
-                break
-            fi
-        done
-        if returns_callable ! then
-            std::List[std::Set[CallableTarget]]::new return
-        fi
-        std::Option[std::String]::None = template_name
-        if
-            method.trait_name.as_str self
-                .store
-                .traits
-                .get_str std::Option::Some(casa_trait) is
-        then
-            for trait_method in casa_trait.methods.iter do
-                if trait_method.name.as_str method.method_name.as_str == then
-                    trait_method.default_function.clone = template_name
-                    break
-                fi
-            done
-        fi
-        if template_name std::Option::Some(name) is then
-            false self.checks self.diagnostics self.store name.as_str ensure_checked_function drop
-            argument_callables name.as_str self
-                .collect_function_return_summary
-                .callables
-                .clone return
-        fi
-        std::List[std::Set[CallableTarget]]::new
     }
 
     fn record_decision_dependencies self:mut$TypeChecker decision:$rules::SemanticFacts {
@@ -16950,8 +16883,8 @@ impl SemanticChecks {
             store std::Option[common::Function]::None receiver infer_method.name.as_str
             rules::resolve_method_semantics = infer_method_opt
             std::Option[CheckedFunction]::None = infer_fn_opt
-            if infer_method_opt std::Option::Some(infer_semantics) is then
-                false self diagnostics store infer_semantics.function_name.as_str
+            if infer_method_opt rules::get_resolved_function_name std::Option::Some(name) is then
+                false self diagnostics store name.as_str
                 ensure_checked_function = infer_fn_opt
             fi
             if infer_fn_opt std::Option::Some(infer_fn) is else
