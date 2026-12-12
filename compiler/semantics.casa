@@ -116,6 +116,13 @@ impl ValueOrigins {
         }
     }
 
+    fn clone_for_summary self:$ValueOrigins -> ValueOrigins {
+        ValueOrigins {
+            live: std::Option[$OwnershipFlow]::None self.live clone_source_origins
+            cleanup: std::Option[$OwnershipFlow]::None self.cleanup clone_source_origins
+        }
+    }
+
     fn merge self:mut$ValueOrigins other:$ValueOrigins {
         other.live self.live.clone merge_origins = self.live
         other.cleanup self.cleanup.clone merge_origins = self.cleanup
@@ -297,6 +304,8 @@ fn same_optional_place place:$std::Option[Place] other:$std::Option[Place] -> bo
 
 enum OriginKind derives std::Eq std::Hashable std::Copy {
     Place
+    # Identify the exclusive alias by its assignment, even after it is rebound.
+    LocalReborrow(i64)
     InputOrigins
     InputPayload
     InputCleanup
@@ -335,8 +344,18 @@ impl Origin: std::Hashable {
 }
 
 impl Origin {
-    fn overlaps self:$Origin place:$Place -> bool {
-        self.kind OriginKind::Place is place self.place.overlaps &&
+    fn is_current_reborrow self:$Origin bindings:$std::Map[std::String BindingLoans] -> bool {
+        if self.place.binding bindings.get std::Option::Some(binding) is else
+            false return
+        fi
+        if binding.origins.live std::Option::Some(sources) is then
+            for source in sources.iter do
+                if source.kind self.kind == then
+                    true return
+                fi
+            done
+        fi
+        false
     }
 
     fn with_capability self:$Origin exclusive:bool -> Origin {
@@ -1050,7 +1069,10 @@ fn project_getter_origins
     fi
     for origin in current_origins.iter do
         if projected_place std::Option::Some(place) is then
-            if origin.kind OriginKind::Place is place origin.place.contains && then
+            if
+                origin.kind OriginKind::Place is origin.kind OriginKind::LocalReborrow(_) is ||
+                place origin.place.contains &&
+            then
                 continue
             fi
         fi
@@ -1061,19 +1083,6 @@ fn project_getter_origins
         adjusted origins append_origin = origins
     done
     origins
-}
-
-# Whether any origin overlaps `place` under the requested access.
-fn does_loan_conflict origins:$std::Option[std::List[Origin]] place:$Place exclusive:bool -> bool {
-    if origins std::Option::Some(items) is else
-        false return
-    fi
-    for origin in items.iter do
-        if place origin.overlaps origin.exclusive exclusive || && then
-            true return
-        fi
-    done
-    false
 }
 
 # Forward the sources of a borrowed binding. A self-reference names the binding's
@@ -1971,6 +1980,31 @@ impl OwnershipChecker {
         exclusive place value self.find_value_origin_conflict
     }
 
+    fn find_conflicting_origin
+        self:$OwnershipChecker
+        origins:$std::Option[std::List[Origin]]
+        place:$Place
+        exclusive:bool
+    -> std::Option[$Origin] {
+        if origins std::Option::Some(items) is else
+            std::Option::None return
+        fi
+        for origin in items.iter do
+            if origin.exclusive exclusive || ! place origin.place.overlaps ! || then
+                continue
+            fi
+            if origin.kind OriginKind::Place is then
+                origin std::Option::Some return
+            fi
+            if origin.kind OriginKind::LocalReborrow(_) is then
+                if self.binding_loans origin.is_current_reborrow then
+                    origin std::Option::Some return
+                fi
+            fi
+        done
+        std::Option::None
+    }
+
     # Report a loan that a value holds on an overlapping place.
     fn find_value_origin_conflict
         self:$OwnershipChecker
@@ -1978,16 +2012,8 @@ impl OwnershipChecker {
         place:$Place
         exclusive:bool
     -> std::Option[LoanConflict] {
-        if value.origins.live std::Option::Some(origins) is then
-            for origin in origins.iter do
-                if
-                    place origin.overlaps
-                    origin.exclusive exclusive || &&
-                then
-                    origin.clone std::Option::Some value self.make_stacked_loan_conflict
-                    std::Option::Some return
-                fi
-            done
+        if exclusive place value.origins.live self.find_conflicting_origin std::Option::Some(origin) is then
+            origin.clone std::Option::Some value self.make_stacked_loan_conflict std::Option::Some return
         fi
         std::Option[LoanConflict]::None
     }
@@ -2120,7 +2146,7 @@ impl OwnershipChecker {
                     .origins
                     .cleanup
             fi = loop_origins: $std::Option[std::List[Origin]]
-            if exclusive place loop_origins does_loan_conflict then
+            if exclusive place loop_origins self.find_conflicting_origin.is_some then
                 common::empty_location = loan_origin
                 if pair.second.location std::Option::Some(location) is then
                     location.clone = loan_origin
@@ -3791,12 +3817,12 @@ impl TypeChecker {
                 common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
             fi
             false = check_origins
-            pair
+            expected std::Option::Some pair
                 .second
                 .origins
-                .live
-                .clone = compared_origins
-            expected_origins.clone = compared_expected
+                .live clone_source_origins
+            = compared_origins
+            expected std::Option::Some expected_origins clone_source_origins = compared_expected
             if pair.first.as_str self.scope.lookup std::Option::Some(typ) is then
                 self.store typ.has_borrow typ common::Type::Function is || typ.has_unresolved_type_var || = check_origins
                 if typ.has_unresolved_type_var then
@@ -3989,7 +4015,12 @@ impl TypeChecker {
             else
                 continue
             fi = active_origins: $std::Option[std::List[Origin]]
-            if exclusive place active_origins does_loan_conflict then
+            if
+                exclusive place active_origins self
+                    .ownership
+                    .find_conflicting_origin
+                    .is_some
+            then
                 common::empty_location binding_name.clone std::Option::Some self.ownership.make_loan_conflict
                 std::Option::Some return
             fi
@@ -6628,7 +6659,7 @@ impl TypeChecker {
     }
 
     fn record_mutation self:mut$TypeChecker destination:$Origin origins:$ValueOrigins {
-        origins.clone = stored
+        origins.clone_for_summary = stored
         if destination self.mutation_summaries.get std::Option::Some(previous) is then
             previous stored.merge
         fi
@@ -8251,6 +8282,7 @@ impl TypeChecker {
     fn collect_assignment_origins
         self:mut$TypeChecker
         name:$str
+        assignment_id:i64
         typ:$common::Type
         function_opt:mut$std::Option[common::Function]
         is_parameter_initialization:bool
@@ -8263,8 +8295,15 @@ impl TypeChecker {
         then
             self.parameters.length self.unnamed_callable_origins return
         fi
+        is_parameter_initialization function_opt typ name self.assignment_origins = live
+        if is_parameter_initialization ! typ.is_exclusive_borrow && then
+            if name self.scope.is_temporary ! live.is_some && then
+                false false assignment_id OriginKind::LocalReborrow name Place::new Origin = alias
+                alias live append_origin = live
+            fi
+        fi
         ValueOrigins {
-            live: is_parameter_initialization function_opt typ name self.assignment_origins
+            live: live
             cleanup: is_parameter_initialization function_opt typ name self.get_assignment_cleanup_origins
         }
     }
@@ -8712,12 +8751,18 @@ impl TypeChecker {
                 self
                     .stack
                     .values
-                    .length 1 - self
+                    .length 1 - = index
+                index self
                     .stack
                     .values
                     .get
                     .unwrap
-                    .place self.ownership.canonical_storage = assigned_storage
+                    .place
+                    .clone = source_place
+                source_place self.ownership.canonical_storage = assigned_storage
+                if effective_type.is_exclusive_borrow then
+                    index source_place effective_type self.report_argument_loan_conflict
+                fi
             fi
 
             std::Option[u64]::None = local_index
@@ -8781,7 +8826,7 @@ impl TypeChecker {
                 then
                     unified_scoped.clone = variable.typ
                 fi
-                is_parameter_initialization function_opt effective_type var_name.as_str
+                is_parameter_initialization function_opt effective_type op.id var_name.as_str
                 self.collect_assignment_origins = origins
                 effective_type self.expect_type
                 assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
@@ -8811,7 +8856,7 @@ impl TypeChecker {
                 "local" effective_type current_local_type var_name.as_str op self.unify_assignment_type = unified_local
                 unified_local.clone std::Option::Some = op.type_hint
                 unified_local.clone var_name.as_str self.scope.set_type drop
-                is_parameter_initialization function_opt effective_type var_name.as_str
+                is_parameter_initialization function_opt effective_type op.id var_name.as_str
                 self.collect_assignment_origins = origins
                 effective_type self.expect_type
                 assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
@@ -8840,7 +8885,7 @@ impl TypeChecker {
                 "capture" effective_type captured_type var_name.as_str op self.unify_assignment_type
                 = unified_capture
                 unified_capture.clone std::Option::Some = op.type_hint
-                is_parameter_initialization function_opt effective_type var_name.as_str
+                is_parameter_initialization function_opt effective_type op.id var_name.as_str
                 self.collect_assignment_origins = origins
                 function_opt origins var_name.as_str self.check_capture_store
                 effective_type self.expect_type
@@ -8857,7 +8902,7 @@ impl TypeChecker {
                 .remove_str = global_opt
             if global_opt std::Option::Some(global_var) is then
                 "global" effective_type global_var op self.unify_variable_assignment
-                is_parameter_initialization function_opt effective_type var_name.as_str
+                is_parameter_initialization function_opt effective_type op.id var_name.as_str
                 self.collect_assignment_origins = origins
                 effective_type self.expect_type
                 assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
@@ -8874,7 +8919,7 @@ impl TypeChecker {
                     .set
                 return
             fi
-            is_parameter_initialization function_opt effective_type var_name.as_str
+            is_parameter_initialization function_opt effective_type op.id var_name.as_str
             self.collect_assignment_origins = origins
             effective_type self.expect_type
             assigned_storage assigned_capability origins var_name.as_str self.current_location self.ownership.record_binding_origins
@@ -10771,6 +10816,9 @@ impl TypeChecker {
         origin:$Origin
     -> bool {
         origin = dependency: $Origin
+        if dependency.kind OriginKind::LocalReborrow(_) is then
+            true return
+        fi
         if dependency.kind OriginKind::Place is ! then
             dependency function self.is_symbolic_return_dependency_valid return
         fi
@@ -12726,6 +12774,12 @@ impl TypeChecker {
             self.current_location "Generic callback field hides a borrowed result in a type parameter"
             common::ErrorKind::TypeMismatch self.diagnostics.record_error
         fi
+        if resolved_expected.is_exclusive_borrow then
+            self
+                .stack
+                .values
+                .length value.place resolved_expected self.report_argument_loan_conflict
+        fi
         resolved_expected value origins.live.clone self.ownership.merge_destination_origins = origins.live
         value.origins.cleanup origins.cleanup.clone merge_origins = origins.cleanup
         value resolved_expected self.expect_value_type
@@ -13796,7 +13850,7 @@ impl TypeChecker {
     fn collect_return_origin_summaries stack:$TypedStack -> std::List[ValueOrigins] {
         std::List[ValueOrigins]::new = summaries
         for value in stack.values.iter do
-            value.origins.clone summaries.push
+            value.origins.clone_for_summary summaries.push
         done
         summaries
     }
@@ -16411,6 +16465,29 @@ impl TypeChecker {
             std::Option::None => false
         end
     }
+}
+
+# Only aliases from outside the loop survive its back edge. None survive a return.
+fn clone_source_origins
+    source:$std::Option[std::List[Origin]]
+    loop_entry:$std::Option[$OwnershipFlow]
+-> std::Option[std::List[Origin]] {
+    if source std::Option::Some(origins) is else
+        std::Option[std::List[Origin]]::None return
+    fi
+    std::List[Origin]::new = summary
+    for origin in origins.iter do
+        if origin.kind OriginKind::LocalReborrow(_) is then
+            if loop_entry std::Option::Some(entry) is else
+                continue
+            fi
+            if entry.bindings origin.is_current_reborrow ! then
+                continue
+            fi
+        fi
+        origin.clone summary.push
+    done
+    summary std::Option::Some
 }
 
 fn clone_runtime_origins source:$std::Option[std::List[Origin]] -> std::Option[std::List[Origin]] {
