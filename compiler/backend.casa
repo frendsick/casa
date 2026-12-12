@@ -4619,9 +4619,10 @@ fn is_leaf_instruction inst:$InstValue -> bool {
     end
 }
 
-struct LeafTemplate {
-    instructions:   std::List[InstValue]
-    locations:      std::List[common::Location]
+# Nested expansion needs the plan while it mutates the emitter that owns
+# the template table. Retain the immutable plan without copying instructions.
+struct LeafTemplate derives std::Clone {
+    body:           std::Shared[FunctionPlan]
     local_bytes:    u64
     start:          u64
     end_index:      u64
@@ -5276,22 +5277,19 @@ impl Emitter {
             "Duplicate machine symbol" self.reject return
         fi
         label.clone self.symbols.add
-        plan match
-            FunctionPlan { actions: actions locations: locations } => locations actions
-        end = bytecode = locations
         ".p2align 6" self.line
         f".type fn_{label}, @function" self.line_string
         f"fn_{label}:" self.line_string
         ".cfi_startproc" self.indent
-        locations self.emit_entry_location
-        name self.register_calls.get_copy_str false locations bytecode self.emit_bytecode
+        plan.locations self.emit_entry_location
+        name self.register_calls.get_copy_str false plan.locations plan.actions self.emit_bytecode
         self.emit_failure_calls
         ".cfi_endproc" self.indent
         f".size fn_{label}, .-fn_{label}" self.line_string
         "" self.line
-        self.templates bytecode find_leaf_range match
+        self.templates plan.actions find_leaf_range match
             std::Option::Some(range) => {
-                range.expanded_count range.end_index range.start range.local_bytes locations bytecode LeafTemplate
+                range.expanded_count range.end_index range.start range.local_bytes plan std::Shared::new LeafTemplate
                 name.to_str self.templates.set
             }
             std::Option::None => {}
@@ -5605,7 +5603,7 @@ impl Emitter {
     fn emit_expanded_or_inst self:mut$Emitter inst:$InstValue cache:mut$ScalarStack is_global:bool {
         if inst InstValue::FnCall(name) is then
             if name self.templates.get std::Option::Some(template) is then
-                is_global cache template self.emit_leaf_template
+                is_global cache template.clone self.emit_leaf_template
                 return
             fi
         fi
@@ -5625,7 +5623,8 @@ impl Emitter {
             common::WORD_SIZE template.local_bytes + self.emit_return_stack_check
         fi
         true = self.expanding_leaf
-        is_global cache template.end_index template.start template.locations template.instructions
+        template.body.get = body
+        is_global cache template.end_index template.start body.locations body.actions
         self.emit_instruction_range
         nested = self.expanding_leaf
         if callsite std::Option::Some(location) is then

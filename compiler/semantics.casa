@@ -1849,7 +1849,7 @@ struct WhileContext {
 # One argument of a call that the borrow conflict check compares with another.
 struct CallBorrowOperand {
     typ:       $common::Type
-    place:     $std::Option[Place]
+    value:     $TypedValue
     parameter: $common::Parameter
 }
 
@@ -2209,6 +2209,68 @@ impl OwnershipChecker {
         std::Option::None
     }
 
+    # A pending exclusive result suspends its source alias even when the
+    # next call asks for shared access. Keep shared payload loans shared.
+    fn find_stacked_origin
+        self:$OwnershipChecker
+        value:$TypedValue
+        place:$Place
+        exclusive:bool
+    -> std::Option[$Origin] {
+        if value.origins.live.is_none then
+            std::Option::None return
+        fi
+        if exclusive ! value.type_value.is_exclusive_borrow && value.place.is_none && then
+            if true place value.origins.live self.find_conflicting_origin std::Option::Some(origin) is then
+                if origin.kind OriginKind::LocalReborrow(_) is then
+                    origin std::Option::Some return
+                fi
+            fi
+        fi
+        exclusive place value.origins.live self.find_conflicting_origin
+    }
+
+    # A returned borrow can have origins but no place. Check each argument's
+    # access against the other's loans. Two results may share a source and
+    # still be disjoint, as in a call to split (ADR-0107).
+    fn find_call_borrow_conflict
+        self:$OwnershipChecker
+        first:$CallBorrowOperand
+        second:$CallBorrowOperand
+    -> std::Option[std::Pair[Place Place]] {
+        if first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow || ! then
+            std::Option::None return
+        fi
+        first.value.get_borrow_places = first_places
+        second.value.get_borrow_places = second_places
+        for place in first_places.iter do
+            for other in second_places.iter do
+                if other place.overlaps then
+                    std::Pair { first: place.clone second: other.clone } std::Option::Some return
+                fi
+            done
+            if second.value.capability ValueCapability::Owned is then
+                continue
+            fi
+            if
+                first.typ.is_exclusive_borrow place second.value self.find_stacked_origin std::Option::Some(origin) is
+            then
+                std::Pair { first: place.clone second: origin.place.clone } std::Option::Some return
+            fi
+        done
+        if first.value.capability ValueCapability::Owned is then
+            std::Option::None return
+        fi
+        for place in second_places.iter do
+            if
+                second.typ.is_exclusive_borrow place first.value self.find_stacked_origin std::Option::Some(origin) is
+            then
+                std::Pair { first: origin.place.clone second: place.clone } std::Option::Some return
+            fi
+        done
+        std::Option::None
+    }
+
     # Report a loan that a value holds on an overlapping place.
     fn find_value_origin_conflict
         self:$OwnershipChecker
@@ -2216,7 +2278,7 @@ impl OwnershipChecker {
         place:$Place
         exclusive:bool
     -> std::Option[LoanConflict] {
-        if exclusive place value.origins.live self.find_conflicting_origin std::Option::Some(origin) is then
+        if exclusive place value self.find_stacked_origin std::Option::Some(origin) is then
             origin.clone std::Option::Some value self.make_stacked_loan_conflict std::Option::Some return
         fi
         std::Option[LoanConflict]::None
@@ -4716,7 +4778,7 @@ impl TypeChecker {
             value self.release_value
             true return
         fi
-        value self.materialize_copy_escape
+        value.source value.type_value self.materialize_copy_escape
         value self.consume_value
         true
     }
@@ -4776,9 +4838,13 @@ impl TypeChecker {
         fi
     }
 
-    pub fn materialize_copy_escape self:mut$TypeChecker value:$TypedValue {
-        if value.type_value self.uses_copy_storage then
-            if value.source std::Option::Some(source_op) is then
+    pub fn materialize_copy_escape
+        self:mut$TypeChecker
+        typ:$common::Type
+        source:$std::Option[i64]
+    {
+        if typ self.uses_copy_storage then
+            if source std::Option::Some(source_op) is then
                 source_op self.ownership.record_operation_move
             fi
         fi
@@ -5721,69 +5787,62 @@ impl TypeChecker {
         ValueOrigins { live: origins cleanup: cleanup_origins }
     }
 
-    fn check_call_borrow_pair
-        self:mut$TypeChecker
+    fn call_borrow_conflict_message
+        self:$TypeChecker
         first:$CallBorrowOperand
         second:$CallBorrowOperand
         operation:$StackOperation
-    {
-        if second.typ.is_borrow ! then
-            return
+    -> std::Option[std::String] {
+        if
+            second first self.ownership.find_call_borrow_conflict
+            std::Option::Some(std::Pair { first: first_name second: second_name }) is
+        else
+            std::Option::None return
         fi
-        if first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow || ! then
-            return
+        if first_name second_name.eq first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow && && then
+            f"Cannot borrow `{self.scope first_name.format}` exclusively more than once in one call"
+        elif first_name second_name.eq then
+            f"Cannot borrow `{self.scope first_name.format}` exclusively while it is also borrowed in the same call"
+        elif first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow && then
+            f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` exclusively in one call"
+        else
+            f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` while one is exclusive"
+        fi = message
+        if
+            "" first
+                .parameter
+                .name
+                .as_str !=
+            "" second
+                .parameter
+                .name
+                .as_str != &&
+        then
+            if operation.diagnostic_name std::Option::Some(name) is then
+                name.as_str self.format_source_name = source_operation
+                f"{message} for parameters `{first.parameter.name}` and `{second.parameter.name}` of `{source_operation}`"
+            else
+                f"{message} for parameters `{first.parameter.name}` and `{second.parameter.name}`"
+            fi = message
         fi
-        if first.place std::Option::Some(first_name) is then
-            if second.place std::Option::Some(second_name) is then
-                if first_name second_name.overlaps ! then
-                    return
-                fi
-                if first_name second_name.eq first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow && && then
-                    f"Cannot borrow `{self.scope first_name.format}` exclusively more than once in one call"
-                elif first_name second_name.eq then
-                    f"Cannot borrow `{self.scope first_name.format}` exclusively while it is also borrowed in the same call"
-                elif first.typ.is_exclusive_borrow second.typ.is_exclusive_borrow && then
-                    f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` exclusively in one call"
-                else
-                    f"Cannot borrow overlapping places `{self.scope first_name.format}` and `{self.scope second_name.format}` while one is exclusive"
-                fi = message
-                if
-                    "" first
-                        .parameter
-                        .name
-                        .as_str !=
-                    "" second
-                        .parameter
-                        .name
-                        .as_str != &&
-                then
-                    if operation.diagnostic_name std::Option::Some(name) is then
-                        name.as_str self.format_source_name = source_operation
-                        f"{message} for parameters `{first.parameter.name}` and `{second.parameter.name}` of `{source_operation}`"
-                    else
-                        f"{message} for parameters `{first.parameter.name}` and `{second.parameter.name}`"
-                    fi = message
-                fi
-                self.current_location message common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
-            fi
-        fi
+        message std::Option::Some
     }
 
-    pub fn check_call_borrow_conflicts
+    fn report_call_borrow_conflict
         self:mut$TypeChecker
         effect:$common::StackEffect
         bindings:mut$std::Map[std::String common::Type]
         operation:$StackOperation
-    {
+    -> bool {
         if 2 effect.parameters.length > then
-            return
+            false return
         fi
         self
             .stack
             .values
             .length = depth
         0 = first_index: u64
-        while first_index effect.parameters.length < first_index depth < && do
+        while first_index 1 + effect.parameters.length < first_index 1 + depth < && do
             first_index effect
                 .parameters
                 .get
@@ -5795,12 +5854,10 @@ impl TypeChecker {
                     .stack
                     .values
                     .get
-                    .unwrap
-                    .place
-                    .clone = first_place
+                    .unwrap = first_value
                 CallBorrowOperand {
                     typ: first_type
-                    place: first_place
+                    value: first_value
                     parameter: first_parameter
                 } = first
                 first_index 1 + = second_index
@@ -5815,20 +5872,25 @@ impl TypeChecker {
                         .stack
                         .values
                         .get
-                        .unwrap
-                        .place
-                        .clone = second_place
+                        .unwrap = second_value
+                    1 += second_index
+                    if second_type.is_borrow ! then
+                        continue
+                    fi
                     CallBorrowOperand {
                         typ: second_type
-                        place: second_place
+                        value: second_value
                         parameter: second_parameter
                     } = second
-                    operation second first self.check_call_borrow_pair
-                    1 += second_index
+                    if operation second first self.call_borrow_conflict_message std::Option::Some(message) is then
+                        self.current_location message common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
+                        true return
+                    fi
                 done
             fi
             1 += first_index
         done
+        false
     }
 
     pub fn check_live_borrow_conflicts
@@ -6073,7 +6135,7 @@ impl TypeChecker {
             return
         fi
         # A duplicable field projects a copy, as in `finish_struct_getter`.
-        if function_opt value.type_value self.type_is_duplicable then
+        if function_opt value.type_value.clone self.type_is_duplicable then
             return
         fi
         f"$getter_receiver_{op.id}" = name
@@ -6216,10 +6278,7 @@ impl TypeChecker {
     # a place borrows through the compiler binding that keeps its receiver or,
     # after a branch or loop-exit join, its field address. Other values borrow a
     # temporary copy that cannot outlive the frame.
-    fn resolve_scalar_borrow_source
-        self:mut$TypeChecker
-        value:$TypedValue
-    -> common::ScalarInputKind {
+    fn resolve_scalar_borrow_source self:$TypeChecker value:$TypedValue -> common::ScalarInputKind {
         if value.place std::Option::Some(place) is then
             place self.resolve_place_borrow return
         fi
@@ -6229,7 +6288,7 @@ impl TypeChecker {
         common::ScalarInputKind::BorrowValue
     }
 
-    fn resolve_place_borrow self:mut$TypeChecker place:$Place -> common::ScalarInputKind {
+    fn resolve_place_borrow self:$TypeChecker place:$Place -> common::ScalarInputKind {
         place.binding.clone place.binding.clone common::BindingReference = binding
         if place.binding.as_str self.scope.resolve_binding_reference std::Option::Some(resolved) is then
             resolved = binding
@@ -6295,26 +6354,52 @@ impl TypeChecker {
 
     # Record the semantic borrow or read before a consumer loses its input values.
     # Generic facts remain symbolic until specialization chooses scalar storage.
-    fn record_scalar_input self:mut$TypeChecker value:$TypedValue expected:$common::Type depth:u64 {
+    fn scalar_input
+        self:$TypeChecker
+        value:$TypedValue
+        expected:$common::Type
+        depth:u64
+    -> std::Option[common::ScalarInput] {
         for input in self.scalar_inputs.iter do
             if input.depth depth == then
-                return
+                std::Option::None return
             fi
         done
         if expected.is_borrow then
             if value.type_value.is_borrow then
-                return
+                std::Option::None return
             fi
             value.type_value resolve_numeric_literal_default = target
             if target.has_unresolved_type_var self.store target.has_scalar_storage || then
-                value self.resolve_scalar_borrow_source target depth common::ScalarInput self.scalar_inputs.push
+                value self.resolve_scalar_borrow_source target depth common::ScalarInput std::Option::Some return
             fi
         elif expected.has_unresolved_type_var ! then
             if value.type_value.borrow_target std::Option::Some(target) is then
                 if target.has_unresolved_type_var self.store target.has_scalar_storage || then
-                    common::ScalarInputKind::Read target.clone depth common::ScalarInput self.scalar_inputs.push
+                    common::ScalarInputKind::Read target.clone depth common::ScalarInput std::Option::Some return
                 fi
             fi
+        fi
+        std::Option::None
+    }
+
+    fn record_scalar_input self:mut$TypeChecker value:$TypedValue expected:$common::Type depth:u64 {
+        if depth expected value self.scalar_input std::Option::Some(input) is then
+            input self.scalar_inputs.push
+        fi
+    }
+
+    fn record_stack_scalar_input self:mut$TypeChecker expected:$common::Type depth:u64 {
+        self
+            .stack
+            .values
+            .length 1 - depth - self
+            .stack
+            .values
+            .get
+            .unwrap = value
+        if depth expected value self.scalar_input std::Option::Some(input) is then
+            input self.scalar_inputs.push
         fi
     }
 
@@ -6336,16 +6421,11 @@ impl TypeChecker {
         0 = index: u64
         while index effect.parameters.length < index leading_values + count < && do
             index leading_values + = depth
-            count 1 - depth - self
-                .stack
-                .values
-                .get
-                .unwrap = value
             depth index effect
                 .parameters
                 .get
                 .unwrap
-                .typ value self.record_scalar_input
+                .typ self.record_stack_scalar_input
             1 += index
         done
     }
@@ -6365,12 +6445,7 @@ impl TypeChecker {
             .length = count
         0 = index: u64
         while index returns.length < index count < && do
-            index self
-                .stack
-                .values
-                .get
-                .unwrap = value
-            count 1 - index - index returns.get.unwrap value self.record_scalar_input
+            count 1 - index - index returns.get.unwrap self.record_stack_scalar_input
             1 += index
         done
     }
@@ -7188,8 +7263,9 @@ impl TypeChecker {
             fi = exclusive_mode
             shared_mode bindings effect self.collect_call_origins = shared_origins
             exclusive_mode bindings effect self.collect_call_origins = exclusive_origins
-            operation bindings effect self.check_call_borrow_conflicts
-            bindings effect self.check_live_borrow_conflicts
+            if operation bindings effect self.report_call_borrow_conflict ! then
+                bindings effect self.check_live_borrow_conflicts
+            fi
         elif returns_borrow then
             CallOriginMode::Shared bindings effect self.collect_call_origins = shared_origins
             CallOriginMode::Exclusive bindings effect self.collect_call_origins
@@ -8145,7 +8221,8 @@ impl TypeChecker {
                     .get
                     .unwrap = source_value
                 source_value.capability ValueCapability::Owned is = source_is_owned
-                source_value self.materialize_copy_escape
+                source_value.source.clone = source
+                source source_type self.materialize_copy_escape
             fi
             if source_is_owned then
                 if self.store source_type.value_representation std::Option::Some(representation) is then
@@ -8384,7 +8461,7 @@ impl TypeChecker {
                     .get
                     .unwrap = value
                 common::BorrowAccess::Shared value.type_value.clone common::apply_borrow_type = expected
-                0 expected value self.record_scalar_input
+                0 expected self.record_stack_scalar_input
             fi
         fi
         if op self.apply_stack_reordering then
@@ -8725,6 +8802,13 @@ impl TypeChecker {
         if binding.origin binding.name.as_str self.scope.bind ! then
             f"Binding `{binding.name}` shadows an existing variable; choose a different name" = message
             op.location message common::ErrorKind::DuplicateName self.diagnostics.record_error_string
+        else
+            # A pattern name can be reused after a previous arm or condition.
+            # An owned payload may have no new loans to replace the old ones.
+            binding.name.as_str self
+                .ownership
+                .binding_loans
+                .delete_str
         fi
     }
 
@@ -8940,7 +9024,7 @@ impl TypeChecker {
                     .get
                     .unwrap = value
                 value.type_value.is_borrow self.store effective_type.has_scalar_storage && = reads_scalar
-                0 effective_type value self.record_scalar_input
+                0 effective_type self.record_stack_scalar_input
                 # Reading a borrowed scalar into an owner finishes before the write.
                 if reads_scalar then
                     effective_type self.expect_type
@@ -9437,7 +9521,7 @@ impl TypeChecker {
                 .get_str = global_opt
             if global_opt std::Option::Some(global_var) is then
                 if global_var.typ.is_unknown ! then
-                    function_opt op var_name.as_str global_var.typ self.stack_push_binding
+                    function_opt op var_name.as_str global_var.typ.clone self.stack_push_binding
                     op var_name.as_str self.share_format_binding
                 else
                     common::Type::Placeholder self.stack_push_type
@@ -11867,7 +11951,7 @@ impl TypeChecker {
                 .get
                 .unwrap
                 .clone = return_value
-            return_value self.materialize_copy_escape
+            return_value.source return_value.type_value self.materialize_copy_escape
             return_value self.finish_value_use
             1 += return_index
         done
@@ -14718,7 +14802,7 @@ impl TypeChecker {
 
     fn check_size_of
         self:mut$TypeChecker
-        op:mut$common::Op
+        op:$common::Op
         target_type:$common::Type
         function_opt:mut$std::Option[common::Function]
     {
@@ -15758,7 +15842,7 @@ fn analyze_ops
             .unwrap
             .clone = stack_value
         if checker.path_continues then
-            stack_value checker.materialize_copy_escape
+            stack_value.source stack_value.type_value checker.materialize_copy_escape
             stack_value checker.finish_value_use
         fi
         stack_value.type_value resolve_numeric_literal_default = final_type
