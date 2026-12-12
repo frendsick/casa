@@ -526,24 +526,24 @@ pub fn substituted_constant_value
     name:$std::String
     subs:mut$std::Map[std::String Type]
 -> std::Option[OpValue] {
-    if name subs.get std::Option::Some(bound) is then
-        if bound Type::Const(constant) is then
-            if constant.is_symbolic then
-                std::Option[OpValue]::None return
-            fi
-            if constant.typ BuiltinType::Bool == then
-                constant.value OpValue::PushBool std::Option::Some return
-            fi
-            if constant.typ BuiltinType::Char == then
-                constant.value OpValue::PushChar std::Option::Some return
-            fi
-            if constant.typ BuiltinType::U64 == 0 constant.value > && then
-                constant.value constant.value u64::wrapping_from.to_str IntegerLiteral::new OpValue::PushInt std::Option::Some return
-            fi
-            constant.value make_integer_op_value std::Option::Some return
-        fi
+    if name subs.get std::Option::Some(Type::Const(constant)) is else
+        std::Option[OpValue]::None return
     fi
-    std::Option[OpValue]::None
+    if constant.argument ConstArgument::Concrete(bits) is else
+        std::Option[OpValue]::None return
+    fi
+    bits copy = value
+    if constant.typ BuiltinType::Bool == then
+        value OpValue::PushBool std::Option::Some return
+    fi
+    if constant.typ BuiltinType::Char == then
+        value OpValue::PushChar std::Option::Some return
+    fi
+    if constant.typ BuiltinType::U64 == value 0 < && then
+        value value u64::wrapping_from.to_str IntegerLiteral::new
+        OpValue::PushInt std::Option::Some return
+    fi
+    value make_integer_op_value std::Option::Some
 }
 
 pub fn substitute_op_value_type
@@ -1516,28 +1516,32 @@ pub struct FunctionType derives std::Clone {
 }
 
 # A compile-time constant in a type-parameter slot (ADR-0152, ADR-0153).
-# Symbolic: `name` set (e.g. `N`), `value` unused. Concrete: `name` empty,
-# `value` holds the constant (integer verbatim, `bool` as 0/1, `char` as
-# codepoint). Float and `str` are rejected before a ConstType exists.
-pub struct ConstType derives std::Clone {
-    pub name:  std::String
-    pub typ:   BuiltinType
-    pub value: i64
+pub struct ConstType derives std::Eq std::Clone {
+    pub typ:      BuiltinType
+    pub argument: ConstArgument
+}
+
+pub enum ConstArgument derives std::Eq std::Clone {
+    Symbolic(std::String)
+    # Integer bits, 0 or 1 for bool, or a Unicode code point for char.
+    Concrete(i64)
 }
 
 impl ConstType {
-    pub fn symbolic name:std::String typ:BuiltinType -> ConstType { 0 typ name ConstType }
+    pub fn symbolic name:std::String typ:BuiltinType -> ConstType {
+        name ConstArgument::Symbolic typ ConstType
+    }
 
-    pub fn concrete value:i64 typ:BuiltinType -> ConstType { value typ "".to_str ConstType }
-
-    pub fn is_symbolic self:$ConstType -> bool { 0 self.name.length != }
+    pub fn concrete value:i64 typ:BuiltinType -> ConstType {
+        value ConstArgument::Concrete typ ConstType
+    }
 
     # Does this argument fit a `const` parameter of `expected_typ`
     # (ADR-0153)? Integer arguments are contextual (fit any width whose range
     # holds them); `bool` and `char` require the same kind. Symbolic arguments
     # must fit for every value of their declared type.
     pub fn fits_parameter self:$ConstType expected_typ:BuiltinType -> bool {
-        if self.is_symbolic then
+        if self.argument ConstArgument::Concrete(value) is else
             if self.typ expected_typ == then
                 true return
             fi
@@ -1554,10 +1558,10 @@ impl ConstType {
             if self.typ.is_integer ! then
                 false return
             fi
-            if self.typ BuiltinType::U64 == 0 self.value > && then
+            if self.typ BuiltinType::U64 == value 0 < && then
                 expected_typ BuiltinType::U64 == return
             fi
-            self.value IntegerLiteral::from_int = literal
+            value copy IntegerLiteral::from_int = literal
             expected_typ Type::Builtin literal.fits return
         fi
         if expected_typ BuiltinType::Bool == then
@@ -1611,10 +1615,10 @@ impl ArrayParameters {
     }
 
     pub fn concrete_length self:$ArrayParameters -> std::Option[u64] {
-        if self.length.is_symbolic then
-            std::Option[u64]::None return
-        fi
-        self.length.value u64::wrapping_from std::Option::Some
+        self.length.argument match
+            ConstArgument::Symbolic(_) => std::Option[u64]::None
+            ConstArgument::Concrete(value) => value copy u64::wrapping_from std::Option::Some
+        end
     }
 }
 
@@ -1747,21 +1751,22 @@ impl Type {
                 name.clone
             }
             Type::Const(const_type) => {
-                if const_type.is_symbolic then
-                    const_type.name.clone
-                elif const_type.typ BuiltinType::Bool == then
-                    if 0 const_type.value != then
-                        "true".to_str
-                    else
-                        "false".to_str
-                    fi
-                else
-                    if const_type.typ BuiltinType::U64 == 0 const_type.value > && then
-                        const_type.value u64::wrapping_from.to_str
-                    else
-                        const_type.value.to_str
-                    fi
-                fi
+                const_type.argument match
+                    ConstArgument::Symbolic(name) => name.clone
+                    ConstArgument::Concrete(value) => {
+                        if const_type.typ BuiltinType::Bool == then
+                            if value 0 != then
+                                "true".to_str
+                            else
+                                "false".to_str
+                            fi
+                        elif const_type.typ BuiltinType::U64 == value 0 < && then
+                            value copy u64::wrapping_from.to_str
+                        else
+                            value.to_str
+                        fi
+                    }
+                end
             }
             Type::Generic(generic) => {
                 if generic.base.as_str SHARED_BORROW_TYPE == 1 generic.params.length == && then
@@ -1866,15 +1871,12 @@ impl Type {
                 fi
             }
             Type::Const(const_type) => {
-                if const_type.is_symbolic then
-                    if const_type.name bindings.get std::Option::Some(bound) is then
-                        bound.clone
-                    else
-                        self.clone
+                if const_type.argument ConstArgument::Symbolic(name) is then
+                    if name bindings.get std::Option::Some(bound) is then
+                        bound.clone return
                     fi
-                else
-                    self.clone
                 fi
+                self.clone
             }
             Type::Generic(generic) => {
                 generic.base = base: $std::String
@@ -1941,7 +1943,7 @@ impl Type {
                 true
             }
             Type::Const(const_type) => {
-                const_type.is_symbolic
+                const_type.argument ConstArgument::Symbolic is
             }
             Type::Generic(generic) => {
                 for param in generic.params.iter do
@@ -1990,7 +1992,10 @@ impl Type {
                 name.as_str type_var ==
             }
             Type::Const(const_type) => {
-                const_type.is_symbolic const_type.name.as_str type_var == &&
+                const_type.argument match
+                    ConstArgument::Symbolic(name) => name.as_str type_var ==
+                    ConstArgument::Concrete(_) => false
+                end
             }
             Type::Generic(generic) => {
                 for param in generic.params.iter do
@@ -2135,9 +2140,7 @@ impl Type {
             }
             Type::Const(c_self) => {
                 if other Type::Const(c_other) is then
-                    c_other.name c_self.name ==
-                    c_other.typ c_self.typ == &&
-                    c_other.value c_self.value == &&
+                    c_self c_other ==
                 else
                     false
                 fi
