@@ -716,11 +716,74 @@ enum BorrowShape derives std::Copy {
     RawStorage
 }
 
-fn type_contains_borrow
+struct BorrowTraversal {
+    expanded: std::Set[common::GenericType]
+    active:   std::List[common::GenericType]
+}
+
+# Reborrowing mut$T can collapse to shared access. A mutable target can also
+# acquire a borrow through a wrapper. Compare just those effects on a recursive
+# edge, since the argument trees themselves may grow without bound.
+fn have_same_borrow_arguments
+    first:$common::GenericType
+    second:$common::GenericType
+    shape:$BorrowShape
+    store:$common::SymbolStore
+-> bool {
+    if shape BorrowShape::Exclusive is shape BorrowShape::MutablePayload is || ! then
+        true return
+    fi
+    if first.params.length second.params.length != then
+        false return
+    fi
+    for
+        pair in second.params.iter first
+            .params
+            .list_iter
+            .zip
+    do
+        if shape BorrowShape::Exclusive is then
+            if pair.first.is_shared_borrow pair.second.is_shared_borrow != then
+                false return
+            fi
+        elif pair.first.is_borrow pair.second.is_borrow != then
+            false return
+        elif store pair.first can_store_borrow store pair.second can_store_borrow != then
+            false return
+        fi
+    done
+    true
+}
+
+impl BorrowTraversal {
+    fn is_active
+        self:$BorrowTraversal
+        generic:$common::GenericType
+        shape:$BorrowShape
+        store:$common::SymbolStore
+    -> bool {
+        for ancestor in self.active.iter do
+            if ancestor.base generic.base != then
+                continue
+            fi
+            if store shape generic ancestor have_same_borrow_arguments then
+                true return
+            fi
+        done
+        false
+    }
+}
+
+fn type_contains_borrow typ:$common::Type shape:$BorrowShape store:$common::SymbolStore -> bool {
+    std::List[common::GenericType]::new std::Set[common::GenericType]::new BorrowTraversal
+    store shape typ visit_borrow_shape
+}
+
+fn visit_borrow_shape
     typ:$common::Type
     shape:$BorrowShape
     store:$common::SymbolStore
-    visiting:mut$std::List[std::String]
+    visiting:mut$BorrowTraversal
 -> bool {
     if
         shape BorrowShape::Captured is shape BorrowShape::MutablePayload is ||
@@ -732,7 +795,7 @@ fn type_contains_borrow
     # of owned capture storage and deliberately stops at a borrow.
     if shape BorrowShape::CallableAccess is then
         if typ.borrow_target std::Option::Some(target) is then
-            visiting store shape target type_contains_borrow return
+            visiting store shape target visit_borrow_shape return
         fi
     fi
     if shape BorrowShape::MutablePayload is then
@@ -754,41 +817,34 @@ fn type_contains_borrow
         end return
     fi
     if typ common::Type::Generic(generic) is then
+        if generic visiting.expanded.has then
+            false return
+        fi
         for parameter in generic.params.iter do
-            if visiting store shape parameter type_contains_borrow then
+            if visiting store shape parameter visit_borrow_shape then
                 true return
             fi
         done
-        if generic.base.as_str visiting common::string_list_contains then
+        # Check arguments before cutting a recursive declaration edge.
+        if store shape generic visiting.is_active then
             false return
         fi
-        generic.base.clone visiting.push
-        std::Map[std::String common::Type]::new = bindings
+        generic.clone visiting.expanded.add
+        generic.clone visiting.active.push
         if generic.base store.structs.get std::Option::Some(casa_struct) is then
-            for
-                pair in generic.params.iter casa_struct
-                    .type_vars
-                    .list_iter
-                    .zip
-            do
-                pair.second.clone pair.first.clone bindings.set
-            done
-            if visiting store shape bindings casa_struct do_struct_fields_contain_borrow then
-                true return
-            fi
+            casa_struct.type_vars typ common::aggregate_type_bindings = bindings
+            visiting store shape bindings casa_struct do_struct_fields_contain_borrow
         elif generic.base store.enums.get std::Option::Some(casa_enum) is then
-            for
-                pair in generic.params.iter casa_enum
-                    .type_vars
-                    .list_iter
-                    .zip
-            do
-                pair.second.clone pair.first.clone bindings.set
-            done
-            if visiting store shape bindings casa_enum do_enum_payloads_contain_borrow then
-                true return
-            fi
-        fi
+            casa_enum.type_vars typ common::aggregate_type_bindings = bindings
+            visiting store shape bindings casa_enum do_enum_payloads_contain_borrow
+        else
+            false
+        fi = found
+        visiting
+            .active
+            .pop
+            .unwrap drop
+        found return
     fi
     false
 }
@@ -820,24 +876,20 @@ fn get_borrow_shape typ:$common::Type store:mut$common::SymbolStore -> i64 {
     if typ common::Type::Generic is ! then
         0 return
     fi
-    typ.format = key
-    if key store.borrow_shapes.get std::Option::Some(cached) is then
+    if typ store.borrow_shapes.get std::Option::Some(cached) is then
         cached copy return
     fi
-    std::List[std::String]::new = shared_visiting
-    std::List[std::String]::new = exclusive_visiting
     0 = shape
-    if shared_visiting store BorrowShape::Shared typ type_contains_borrow then
+    if store BorrowShape::Shared typ type_contains_borrow then
         SHARED_BORROW_SHAPE shape | = shape
     fi
-    if exclusive_visiting store BorrowShape::Exclusive typ type_contains_borrow then
+    if store BorrowShape::Exclusive typ type_contains_borrow then
         EXCLUSIVE_BORROW_SHAPE shape | = shape
     fi
-    std::List[std::String]::new = captured_visiting
-    if captured_visiting store BorrowShape::Captured typ type_contains_borrow then
+    if store BorrowShape::Captured typ type_contains_borrow then
         CAPTURED_BORROW_SHAPE shape | = shape
     fi
-    shape key store.borrow_shapes.set
+    shape typ.clone store.borrow_shapes.set
     shape
 }
 
@@ -850,57 +902,59 @@ impl common::Type {
         store self get_borrow_shape EXCLUSIVE_BORROW_SHAPE & 0 !=
     }
 
+    pub fn has_mutable_payload self:$common::Type store:$common::SymbolStore -> bool {
+        store BorrowShape::MutablePayload self type_contains_borrow
+    }
+
     pub fn has_borrow self:$common::Type store:mut$common::SymbolStore -> bool {
         store self get_borrow_shape SHARED_BORROW_SHAPE EXCLUSIVE_BORROW_SHAPE | & 0 !=
     }
 }
 
-fn does_cleanup_observe_borrow
+fn does_cleanup_observe_borrow typ:$common::Type store:mut$common::SymbolStore -> bool {
+    std::Set[common::GenericType]::new store typ does_nested_cleanup_observe_borrow
+}
+
+# Cleanup follows owned fields, so each concrete substitution matters. A sibling
+# with the same base can have different fields and different drop hooks.
+fn does_nested_cleanup_observe_borrow
     typ:$common::Type
     store:mut$common::SymbolStore
-    visiting:mut$std::List[std::String]
+    visited:mut$std::Set[common::GenericType]
 -> bool {
-    if typ.is_borrow then
+    if typ common::Type::Generic(generic) is else
         false return
     fi
-    if
-        store typ common::find_drop_function_name.is_some
-        store typ.has_borrow &&
-    then
+    if generic visited.has then
+        false return
+    fi
+    generic.clone visited.add
+    if store typ common::find_drop_function_name.is_some store typ.has_borrow && then
         true return
     fi
-    if typ.clone common::Type::Generic(generic) is then
-        typ.format = type_key
-        if type_key.as_str visiting common::string_list_contains then
-            false return
-        fi
-        type_key.clone visiting.push
 
-        std::List[common::Type]::new = child_types
-        if typ.array_parameters std::Option::Some(parameters) is then
-            parameters.element.clone child_types.push
-        elif generic.base.as_str store.structs.get_str std::Option::Some(casa_struct) is then
-            casa_struct.type_vars typ common::aggregate_type_bindings = bindings
-            for member in casa_struct.members.iter do
-                bindings member.typ.substitute child_types.push
-            done
-        elif generic.base.as_str store.enums.get_str std::Option::Some(casa_enum) is then
-            casa_enum.type_vars typ common::aggregate_type_bindings = bindings
-            for pair in casa_enum.variant_types.iter do
-                for payload in pair.second.iter do
-                    bindings payload.substitute child_types.push
-                done
-            done
-        fi
-
-        for child_type in child_types.iter do
-            if visiting store child_type does_cleanup_observe_borrow then
-                visiting.pop.unwrap drop
-                true return
-            fi
+    std::List[common::Type]::new = child_types
+    if typ.array_parameters std::Option::Some(parameters) is then
+        parameters.element.clone child_types.push
+    elif generic.base.as_str store.structs.get_str std::Option::Some(casa_struct) is then
+        casa_struct.type_vars typ common::aggregate_type_bindings = bindings
+        for member in casa_struct.members.iter do
+            bindings member.typ.substitute child_types.push
         done
-        visiting.pop.unwrap drop
+    elif generic.base.as_str store.enums.get_str std::Option::Some(casa_enum) is then
+        casa_enum.type_vars typ common::aggregate_type_bindings = bindings
+        for pair in casa_enum.variant_types.iter do
+            for payload in pair.second.iter do
+                bindings payload.substitute child_types.push
+            done
+        done
     fi
+
+    for child_type in child_types.iter do
+        if visited store child_type does_nested_cleanup_observe_borrow then
+            true return
+        fi
+    done
     false
 }
 
@@ -3843,8 +3897,7 @@ impl TypeChecker {
                 .origins
                 .cleanup
                 .clone = cleanup_origins
-            std::List[std::String]::new = visiting
-            if visiting self.store typ does_cleanup_observe_borrow then
+            if self.store typ does_cleanup_observe_borrow then
                 origins cleanup_origins merge_origins = cleanup_origins
             fi
             std::Option[Place]::None typ.capability ValueOrigins { live: origins cleanup: cleanup_origins } name.as_str self.current_location self.ownership.record_binding_origins
@@ -3958,9 +4011,8 @@ impl TypeChecker {
             fi
             self.store unresolved_copy_type typ rules::type_has_satisfying_trait_impl return
         fi
-        typ.format = type_name
         if
-            type_name self
+            typ self
                 .store
                 .copy_types
                 .get std::Option::Some(cached) is
@@ -3972,7 +4024,7 @@ impl TypeChecker {
         if is_copy ! then
             self.store copy_type typ rules::type_has_satisfying_trait_impl = is_copy
         fi
-        is_copy type_name self
+        is_copy typ.clone self
             .store
             .copy_types
             .set
@@ -5251,8 +5303,7 @@ impl TypeChecker {
             .get_mut
             .unwrap = value
         origins.clone = value.origins.live
-        std::List[std::String]::new = visiting
-        if visiting self.store typ does_cleanup_observe_borrow then
+        if self.store typ does_cleanup_observe_borrow then
             origins = value.origins.cleanup
         fi
     }
@@ -5801,9 +5852,8 @@ impl TypeChecker {
         if duplicable self.store value_type.has_borrow ! && then
             return
         fi
-        std::List[std::String]::new = visiting
         value_type.has_unresolved_type_var
-        visiting self.store BorrowShape::MutablePayload value_type type_contains_borrow || = mutable_payload
+        self.store value_type.has_mutable_payload || = mutable_payload
         value_index self
             .stack
             .values
@@ -6353,8 +6403,7 @@ impl TypeChecker {
         if self.store resolved_return.has_borrow ! then
             ValueOrigins::new return
         fi
-        std::List[std::String]::new = visiting
-        if visiting self.store resolved_return does_cleanup_observe_borrow ! then
+        if self.store resolved_return does_cleanup_observe_borrow ! then
             std::Option[std::List[Origin]]::None = origins.cleanup
         fi
         origins
@@ -6403,8 +6452,7 @@ impl TypeChecker {
             if self.store resolved_return.has_exclusive_borrow then
                 sources.exclusive origins merge_origins = origins
             fi
-            std::List[std::String]::new = visiting
-            if visiting self.store resolved_return does_cleanup_observe_borrow then
+            if self.store resolved_return does_cleanup_observe_borrow then
                 origins cleanup_origins merge_origins = cleanup_origins
             fi
             ValueOrigins { live: origins cleanup: cleanup_origins } ReturnCleanupMode::Exact return
@@ -6417,8 +6465,7 @@ impl TypeChecker {
         if self.store resolved_return.has_exclusive_borrow then
             sources.exclusive origins merge_origins = origins
         fi
-        std::List[std::String]::new = visiting
-        if visiting self.store resolved_return does_cleanup_observe_borrow then
+        if self.store resolved_return does_cleanup_observe_borrow then
             ValueOrigins { live: origins cleanup: std::Option[std::List[Origin]]::None } ReturnCleanupMode::AllOrigins return
         fi
         ValueOrigins { live: origins cleanup: std::Option[std::List[Origin]]::None } ReturnCleanupMode::NoCleanup
@@ -6598,8 +6645,7 @@ impl TypeChecker {
             destination.kind OriginKind::Place is ! destination.kind OriginKind::CallableCaptures is ! &&
         then
             if payload_type.has_unresolved_type_var payload_type.is_unknown_placeholder || ! then
-                std::List[std::String]::new = visiting
-                if visiting self.store BorrowShape::MutablePayload payload_type type_contains_borrow ! then
+                if self.store payload_type.has_mutable_payload ! then
                     return
                 fi
             fi
@@ -6628,10 +6674,9 @@ impl TypeChecker {
             previous.capability = capability
             previous.storage.clone = storage
         fi
-        std::List[std::String]::new = visiting
         if typ.is_borrow then
             std::Option[std::List[Origin]]::None = retained_cleanup
-        elif typ.has_unresolved_type_var visiting self.store typ does_cleanup_observe_borrow || then
+        elif typ.has_unresolved_type_var self.store typ does_cleanup_observe_borrow || then
             origins.live retained_cleanup merge_origins = retained_cleanup
         fi
         storage capability ValueOrigins { live: retained cleanup: retained_cleanup.clone } name self.current_location
@@ -6694,9 +6739,8 @@ impl TypeChecker {
             if CallStackLayout::ArgumentsOnly index self.call_argument_at std::Option::Some(argument) is else
                 continue
             fi
-            std::List[std::String]::new = visiting
             if
-                visiting self.store BorrowShape::CallableAccess argument.type_value type_contains_borrow
+                self.store BorrowShape::CallableAccess argument.type_value type_contains_borrow
                 argument.type_value.has_unresolved_type_var ||
                 argument.type_value.is_unknown_placeholder ||
             then
@@ -8184,8 +8228,7 @@ impl TypeChecker {
             true false OriginKind::InputCleanup name Place::new Origin = dependency
             dependency std::Option[std::List[Origin]]::None append_origin return
         fi
-        std::List[std::String]::new = visiting
-        if visiting self.store typ does_cleanup_observe_borrow then
+        if self.store typ does_cleanup_observe_borrow then
             true false OriginKind::InputCleanup name Place::new Origin = dependency
             dependency std::Option[std::List[Origin]]::None append_origin return
         fi
@@ -10688,8 +10731,7 @@ impl TypeChecker {
                 if parameter.typ TypeChecker::does_type_need_symbolic_origin then
                     true return
                 fi
-                std::List[std::String]::new = visiting
-                visiting self.store parameter.typ does_cleanup_observe_borrow return
+                self.store parameter.typ does_cleanup_observe_borrow return
             fi
             parameter.typ TypeChecker::does_type_need_symbolic_origin
             self.store parameter.typ get_borrow_shape 0 != || return
@@ -10699,8 +10741,7 @@ impl TypeChecker {
                 continue
             fi
             if dependency.kind OriginKind::InputCleanup is then
-                std::List[std::String]::new = visiting
-                visiting self.store capture.typ does_cleanup_observe_borrow return
+                self.store capture.typ does_cleanup_observe_borrow return
             fi
             if dependency.exclusive then
                 self.store capture.typ.has_exclusive_borrow return
@@ -11024,8 +11065,7 @@ impl TypeChecker {
             true exclusive OriginKind::InputOrigins capture.name.as_str Place::new Origin
             std::Option[std::List[Origin]]::None append_origin = origins
             std::Option[std::List[Origin]]::None = cleanup_origins
-            std::List[std::String]::new = visiting
-            if visiting self.store capture.typ does_cleanup_observe_borrow then
+            if self.store capture.typ does_cleanup_observe_borrow then
                 true exclusive OriginKind::InputCleanup capture.name.as_str Place::new Origin
                 cleanup_origins append_origin = cleanup_origins
             fi
@@ -12091,8 +12131,7 @@ impl TypeChecker {
                 .match_origins
                 .cleanup
                 .clone = cleanup_origins
-            std::List[std::String]::new = visiting
-            if visiting self.store binding_type does_cleanup_observe_borrow then
+            if self.store binding_type does_cleanup_observe_borrow then
                 origins cleanup_origins merge_origins = cleanup_origins
             fi
             binding_type.capability = capability
@@ -12690,10 +12729,13 @@ impl TypeChecker {
                 origins bindings member.typ self.expect_aggregate_value
             done
             if 0 casa_struct.type_vars.length != then
-                bindings casa_struct.type_vars casa_struct.name.as_str
+                bindings casa_struct.type_vars casa_struct
+                    .identity
+                    .base
+                    .as_str
                 common::build_resolved_type
             else
-                casa_struct.name.clone common::GenericType::new common::Type::Generic
+                casa_struct.identity.clone common::Type::Generic
             fi = result_type
             result_type.clone std::Option::Some = op.type_hint
             self.store origins result_type resolve_cleanup_origins = origins
@@ -14121,9 +14163,9 @@ impl TypeChecker {
                 .get
                 .unwrap = returned
             returned.clone = origins
-            std::List[std::String]::new = visiting
             if
-                summary.has_raw_storage visiting self.store BorrowShape::RawStorage return_type type_contains_borrow &&
+                summary.has_raw_storage
+                self.store BorrowShape::RawStorage return_type type_contains_borrow &&
             then
                 # Pointer operations can hide payloads in nested raw owners.
                 # Keep their input contract without widening ordinary aggregates.
@@ -14181,9 +14223,9 @@ impl TypeChecker {
                     .live
                     .clone
                 TypeChecker::merge_dependency_origins = returned.origins.live
-                std::List[std::String]::new = visiting
                 if
-                    visiting self.store return_type does_cleanup_observe_borrow carries_captures || return_type.has_unresolved_type_var ||
+                    self.store return_type does_cleanup_observe_borrow
+                    carries_captures || return_type.has_unresolved_type_var ||
                 then
                     returned.origins.live returned
                         .origins
@@ -16505,26 +16547,25 @@ impl SemanticChecks {
     }
 }
 
+fn can_store_borrow target:$common::Type store:$common::SymbolStore -> bool {
+    target.has_unresolved_type_var
+    store BorrowShape::Shared target type_contains_borrow ||
+    store BorrowShape::Exclusive target type_contains_borrow ||
+    store BorrowShape::Captured target type_contains_borrow ||
+}
+
 fn does_mutable_target_contain_borrow
     typ:$common::Type
     target:$common::Type
     store:$common::SymbolStore
-    visiting:mut$std::List[std::String]
+    visiting:mut$BorrowTraversal
 -> bool {
     if typ.is_exclusive_borrow then
-        std::List[std::String]::new = shared_visiting
-        std::List[std::String]::new = exclusive_visiting
-        std::List[std::String]::new = captured_visiting
-        if
-            target.has_unresolved_type_var
-            shared_visiting store BorrowShape::Shared target type_contains_borrow ||
-            exclusive_visiting store BorrowShape::Exclusive target type_contains_borrow ||
-            captured_visiting store BorrowShape::Captured target type_contains_borrow ||
-        then
+        if store target can_store_borrow then
             true return
         fi
     fi
-    visiting store BorrowShape::MutablePayload target type_contains_borrow return
+    visiting store BorrowShape::MutablePayload target visit_borrow_shape return
 }
 
 fn do_struct_fields_contain_borrow
@@ -16532,11 +16573,11 @@ fn do_struct_fields_contain_borrow
     bindings:mut$std::Map[std::String common::Type]
     shape:$BorrowShape
     store:$common::SymbolStore
-    visiting:mut$std::List[std::String]
+    visiting:mut$BorrowTraversal
 -> bool {
     for member in casa_struct.members.iter do
         bindings member.typ.substitute = member_type
-        if visiting store shape member_type type_contains_borrow then
+        if visiting store shape member_type visit_borrow_shape then
             true return
         fi
     done
@@ -16548,12 +16589,12 @@ fn do_enum_payloads_contain_borrow
     bindings:mut$std::Map[std::String common::Type]
     shape:$BorrowShape
     store:$common::SymbolStore
-    visiting:mut$std::List[std::String]
+    visiting:mut$BorrowTraversal
 -> bool {
     for pair in casa_enum.variant_types.iter do
         for payload_type in pair.second.iter do
             bindings payload_type.substitute = resolved
-            if visiting store shape resolved type_contains_borrow then
+            if visiting store shape resolved visit_borrow_shape then
                 true return
             fi
         done

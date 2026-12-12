@@ -1147,14 +1147,20 @@ pub fn pattern_guard_ops op:$Op -> std::List[Op] {
     std::List[Op]::new
 }
 
+# Declarations use their canonical base alone. A specialized Copy body retains
+# its type arguments to distinguish field layouts even when display text agrees.
 pub struct CasaEnum derives std::Clone {
-    pub name:              std::String
+    pub identity:          GenericType
     pub variants:          std::List[std::String]
     pub location:          Location
     pub variant_types:     std::Map[std::String std::List[Type]]
     pub type_vars:         std::List[std::String]
     pub derived_traits:    std::List[std::String]
     pub variant_locations: std::Map[std::String Location]
+}
+
+impl CasaEnum {
+    pub fn name self:$CasaEnum -> $std::String { self.identity.base }
 }
 
 pub fn has_inner_values casa_enum:$CasaEnum -> bool {
@@ -1167,12 +1173,16 @@ pub fn has_inner_values casa_enum:$CasaEnum -> bool {
 }
 
 pub struct CasaStruct derives std::Clone {
-    pub name:           std::String
+    pub identity:       GenericType
     pub members:        std::List[Member]
     pub location:       Location
     pub type_vars:      std::List[std::String]
     pub derived_traits: std::List[std::String]
     pub is_extern:      bool
+}
+
+impl CasaStruct {
+    pub fn name self:$CasaStruct -> $std::String { self.identity.base }
 }
 
 pub struct TraitMethod derives std::Clone {
@@ -1569,12 +1579,12 @@ pub struct FunctionType derives std::Clone {
 }
 
 # A compile-time constant in a type-parameter slot (ADR-0152, ADR-0153).
-pub struct ConstType derives std::Eq std::Clone {
+pub struct ConstType derives std::Eq std::Clone std::Hashable {
     pub typ:      BuiltinType
     pub argument: ConstArgument
 }
 
-pub enum ConstArgument derives std::Eq std::Clone {
+pub enum ConstArgument derives std::Eq std::Clone std::Hashable {
     Symbolic(std::String)
     # Integer bits, 0 or 1 for bool, or a Unicode code point for char.
     Concrete(i64)
@@ -1651,7 +1661,7 @@ impl BorrowAccess {
     }
 }
 
-pub enum Type derives std::Clone {
+pub enum Type derives std::Clone std::Eq std::Hashable {
     # Unset declarations and invalid source types have no type yet.
     Unknown
     # Inference and recovery can supply a value whose type is still unknown.
@@ -2156,56 +2166,6 @@ impl Type {
             Type::Generic(generic) => generic.has_unresolved
             Type::Function(fn_type) => fn_type.has_unresolved
             _ => false
-        end
-    }
-
-    pub fn eq self:$Type other:$Type -> bool {
-        self match
-            Type::TraitSelf => other Type::TraitSelf is
-            Type::Unknown => other Type::Unknown is
-            Type::Placeholder => other Type::Placeholder is
-            Type::Missing => other Type::Missing is
-            Type::IntegerLiteral => other Type::IntegerLiteral is
-            Type::FloatLiteral => other Type::FloatLiteral is
-            Type::Builtin(b_self) => {
-                if other Type::Builtin(b_other) is then
-                    b_other b_self ==
-                else
-                    false
-                fi
-            }
-            Type::TypeVar(n_self) => {
-                if other Type::TypeVar(n_other) is then
-                    n_other n_self ==
-                else
-                    false
-                fi
-            }
-            Type::Const(c_self) => {
-                if other Type::Const(c_other) is then
-                    c_self c_other ==
-                else
-                    false
-                fi
-            }
-            Type::Borrow(access target) => {
-                if access other.borrow_target_for std::Option::Some(actual) is else
-                    false return
-                fi
-                actual target.get.eq
-            }
-            Type::Generic(g_self) => {
-                if other Type::Generic(g_other) is else
-                    false return
-                fi
-                g_other g_self.eq
-            }
-            Type::Function(f_self) => {
-                if other Type::Function(f_other) is else
-                    false return
-                fi
-                f_other f_self.eq
-            }
         end
     }
 }
@@ -3094,8 +3054,8 @@ pub struct SymbolStore derives std::Clone {
     trait_impls_by_receiver:    std::Map[ReceiverGroup std::List[u64]]
     trait_impls_by_pair:        std::Map[TraitImplGroup std::List[u64]]
     pub builtins:               std::Set[std::String]
-    pub copy_types:             std::Map[std::String bool]
-    pub borrow_shapes:          std::Map[std::String i64]
+    pub copy_types:             std::Map[Type bool]
+    pub borrow_shapes:          std::Map[Type i64]
     pub public_symbols:         std::Set[std::String]
     pub private_symbols:        std::Set[std::String]
     pub module_private_symbols: std::Set[std::String]
@@ -3724,8 +3684,8 @@ impl SymbolStore {
         std::Set[std::String]::new
         std::Set[std::String]::new
         std::Set[std::String]::new
-        std::Map[std::String i64]::new
-        std::Map[std::String bool]::new
+        std::Map[Type i64]::new
+        std::Map[Type bool]::new
         std::Set[std::String]::new
         std::Map[TraitImplGroup std::List[u64]]::new
         std::Map[ReceiverGroup std::List[u64]]::new
@@ -3805,7 +3765,7 @@ fn make_field_storage_plan
 fn find_inline_word_body
     typ:$Type
     store:$SymbolStore
-    visiting:mut$std::Set[std::String]
+    visiting:mut$std::Set[GenericType]
 -> std::Option[TypeLayout] {
     if typ Type::Generic(generic) is else
         std::Option[TypeLayout]::None return
@@ -3832,7 +3792,7 @@ fn plan_aggregate_field_storage
     typ:$Type
     offset:u64
     store:$SymbolStore
-    visiting:mut$std::Set[std::String]
+    visiting:mut$std::Set[GenericType]
 -> std::Option[FieldStoragePlan] {
     if typ.has_unresolved_type_var then
         WORD_SIZE WORD_SIZE TypeLayout = layout
@@ -4014,7 +3974,9 @@ impl Type {
 pub fn copy_storage_struct typ:$Type shape:$CasaStruct -> CasaStruct {
     shape.type_vars typ aggregate_type_bindings = substitutions
     shape.clone = concrete
-    typ.format = concrete.name
+    if typ Type::Generic(generic) is then
+        generic.clone = concrete.identity
+    fi
     std::List[std::String]::new = concrete.type_vars
     for member in concrete.members.iter_mut do
         substitutions member.typ.substitute = member.typ
@@ -4025,7 +3987,9 @@ pub fn copy_storage_struct typ:$Type shape:$CasaStruct -> CasaStruct {
 pub fn copy_storage_enum typ:$Type shape:$CasaEnum -> CasaEnum {
     shape.type_vars typ aggregate_type_bindings = substitutions
     shape.clone = concrete
-    typ.format = concrete.name
+    if typ Type::Generic(generic) is then
+        generic.clone = concrete.identity
+    fi
     std::List[std::String]::new = concrete.type_vars
     for variant in shape.variant_types.iter do
         std::List[Type]::new = payload
@@ -4100,22 +4064,21 @@ fn check_extern_struct_field
     if store typ.is_extern_struct ! then
         false return
     fi
-    typ.format = type_name
-    if type_name visiting.has then
+    if generic.base visiting.has then
         false return
     fi
-    type_name.clone visiting.add
+    generic.base.clone visiting.add
     generic.base store
         .structs
         .get
         .unwrap = casa_struct
     for member in casa_struct.members.iter do
         if visiting store member.typ check_extern_struct_field ! then
-            type_name visiting.remove
+            generic.base visiting.remove
             false return
         fi
     done
-    type_name visiting.remove
+    generic.base visiting.remove
     true
 }
 
@@ -4182,7 +4145,7 @@ fn plan_struct_field_storage
     offset:u64
     casa_struct:$CasaStruct
     store:$SymbolStore
-    visiting:mut$std::Set[std::String]
+    visiting:mut$std::Set[GenericType]
 -> std::Option[FieldStoragePlan] {
     # Affine generic fields retain declaration-time placement. Copy declarations
     # are specialized before this shared field planner runs.
@@ -4204,7 +4167,7 @@ pub fn struct_type_layout
     typ:$Type
     casa_struct:$CasaStruct
     store:$SymbolStore
-    visiting:mut$std::Set[std::String]
+    visiting:mut$std::Set[GenericType]
 -> std::Option[TypeLayout] {
     0 = size: u64
     1 = alignment: u64
@@ -4235,7 +4198,7 @@ pub fn enum_type_layout
     typ:$Type
     casa_enum:$CasaEnum
     store:$SymbolStore
-    visiting:mut$std::Set[std::String]
+    visiting:mut$std::Set[GenericType]
 -> std::Option[TypeLayout] {
     WORD_SIZE = size: u64
     WORD_SIZE = alignment: u64
@@ -4262,21 +4225,26 @@ pub fn enum_type_layout
     alignment size TypeLayout std::Option::Some
 }
 
+struct VariantLayoutKey derives std::Eq std::Hashable std::Clone {
+    owner:   GenericType
+    variant: std::String
+}
+
 # One planner belongs to one backend request and borrows its immutable store.
 # Cache only independent queries with a fresh recursion path. Nested layout results
 # can depend on the current recursion cut point and must not enter these caches.
 pub struct LayoutPlanner {
     store:         $SymbolStore
-    sizes:         std::Map[std::String std::Option[u64]]
-    struct_fields: std::Map[std::String std::List[FieldStoragePlan]]
-    enum_fields:   std::Map[std::String std::List[FieldStoragePlan]]
+    sizes:         std::Map[Type std::Option[u64]]
+    struct_fields: std::Map[GenericType std::List[FieldStoragePlan]]
+    enum_fields:   std::Map[VariantLayoutKey std::List[FieldStoragePlan]]
 }
 
 impl LayoutPlanner {
     pub fn new store:$SymbolStore -> LayoutPlanner {
-        std::Map[std::String std::List[FieldStoragePlan]]::new
-        std::Map[std::String std::List[FieldStoragePlan]]::new
-        std::Map[std::String std::Option[u64]]::new
+        std::Map[VariantLayoutKey std::List[FieldStoragePlan]]::new
+        std::Map[GenericType std::List[FieldStoragePlan]]::new
+        std::Map[Type std::Option[u64]]::new
         store LayoutPlanner
     }
 
@@ -4284,12 +4252,11 @@ impl LayoutPlanner {
         if typ.is_borrow typ Type::Builtin is || typ Type::Function is || then
             self.store typ.inline_size return
         fi
-        typ.format = name
-        if name self.sizes.get std::Option::Some(size) is then
+        if typ self.sizes.get std::Option::Some(size) is then
             size.clone return
         fi
         self.store typ.inline_size = size
-        size.clone name self.sizes.set
+        size.clone typ.clone self.sizes.set
         size
     }
 
@@ -4301,8 +4268,8 @@ impl LayoutPlanner {
         if casa_struct.members.length member_index <= then
             std::Option[FieldStoragePlan]::None return
         fi
-        if casa_struct.name self.struct_fields.has ! then
-            std::Set[std::String]::new = visiting
+        if casa_struct.identity self.struct_fields.has ! then
+            std::Set[GenericType]::new = visiting
             std::List[FieldStoragePlan]::new = fields
             0 = offset: u64
             for member in casa_struct.members.iter do
@@ -4317,9 +4284,9 @@ impl LayoutPlanner {
                     break
                 fi
             done
-            fields casa_struct.name.clone self.struct_fields.set
+            fields casa_struct.identity.clone self.struct_fields.set
         fi
-        casa_struct.name self
+        casa_struct.identity self
             .struct_fields
             .get
             .unwrap = fields
@@ -4342,9 +4309,9 @@ impl LayoutPlanner {
             if payload_types.length payload_index <= then
                 std::Option[FieldStoragePlan]::None return
             fi
-            f"{casa_enum.name}::{variant_name}" = name
-            if name self.enum_fields.has ! then
-                std::Set[std::String]::new = visiting
+            variant_name.to_str casa_enum.identity.clone VariantLayoutKey = key
+            if key self.enum_fields.has ! then
+                std::Set[GenericType]::new = visiting
                 std::List[FieldStoragePlan]::new = fields
                 WORD_SIZE = offset: u64
                 for payload_type in payload_types.iter do
@@ -4358,9 +4325,9 @@ impl LayoutPlanner {
                         break
                     fi
                 done
-                fields name.clone self.enum_fields.set
+                fields key.clone self.enum_fields.set
             fi
-            name self
+            key self
                 .enum_fields
                 .get
                 .unwrap = fields
@@ -4379,7 +4346,7 @@ impl LayoutPlanner {
 fn array_type_layout
     parameters:ArrayParameters
     store:$SymbolStore
-    visiting:mut$std::Set[std::String]
+    visiting:mut$std::Set[GenericType]
 -> std::Option[TypeLayout] {
     if parameters.concrete_length std::Option::Some(length) is else
         std::Option[TypeLayout]::None return
@@ -4399,7 +4366,7 @@ fn array_type_layout
 pub fn type_layout
     typ:$Type
     store:$SymbolStore
-    visiting:mut$std::Set[std::String]
+    visiting:mut$std::Set[GenericType]
 -> std::Option[TypeLayout] {
     typ match
         Type::Builtin(builtin) => {
@@ -4412,11 +4379,10 @@ pub fn type_layout
             if typ.array_parameters std::Option::Some(parameters) is then
                 visiting store parameters array_type_layout return
             fi
-            typ.format = type_name
-            if type_name visiting.has then
+            if generic visiting.has then
                 WORD_SIZE WORD_SIZE TypeLayout std::Option::Some return
             fi
-            type_name.clone visiting.add
+            generic.clone visiting.add
             std::Option[TypeLayout]::None = result
             if generic.base store.structs.get std::Option::Some(casa_struct) is then
                 if store typ.has_copy_layout then
@@ -4433,7 +4399,7 @@ pub fn type_layout
                     visiting store casa_enum typ enum_type_layout = result
                 fi
             fi
-            type_name visiting.remove
+            generic visiting.remove
             result
         }
         _ => {
@@ -4444,7 +4410,7 @@ pub fn type_layout
 
 impl Type {
     pub fn inline_size self:$Type store:$SymbolStore -> std::Option[u64] {
-        std::Set[std::String]::new = visiting
+        std::Set[GenericType]::new = visiting
         if visiting store self type_layout std::Option::Some(layout) is then
             layout.size std::Option::Some
         else
@@ -4628,8 +4594,22 @@ pub fn operator_to_op_value operator_kind:OperatorKind -> std::Option[OpValue] {
     end
 }
 
-impl GenericType {
-    fn eq self:$GenericType other:$GenericType -> bool {
+# Use the same multiplier as derived hashes. Mix each sequence length so
+# function inputs and results have distinct boundaries.
+const TYPE_HASH_MULTIPLIER 33
+
+fn hash_types types:$std::List[Type] seed:i64 -> i64 {
+    types.length i64::wrapping_from TYPE_HASH_MULTIPLIER seed.wrapping_mul.wrapping_add = hash
+    for typ in types.iter do
+        typ.hash TYPE_HASH_MULTIPLIER hash.wrapping_mul.wrapping_add = hash
+    done
+    hash
+}
+
+impl GenericType: std::Hashable {
+    pub fn hash self:$GenericType -> i64 { self.base.hash self.params hash_types }
+
+    pub fn eq self:$GenericType other:$GenericType -> bool {
         # Clones share one immutable backing.
         if other.data.get ptr::from_ref self.data.get ptr::from_ref == then
             true return
@@ -4644,8 +4624,12 @@ impl GenericType {
     }
 }
 
-impl FunctionType {
-    fn eq self:$FunctionType other:$FunctionType -> bool {
+impl FunctionType: std::Hashable {
+    pub fn hash self:$FunctionType -> i64 {
+        0 self.parameters hash_types self.return_types hash_types
+    }
+
+    pub fn eq self:$FunctionType other:$FunctionType -> bool {
         if other.parameters self.parameters have_equal_types ! then
             false return
         fi
