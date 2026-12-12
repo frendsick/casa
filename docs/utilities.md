@@ -27,8 +27,8 @@ argparse::ArgParser::new = parser
 parser.parse_args = arguments
 ```
 
-`parse_args` handles `-h` and `--help`. Invalid arguments print usage and
-terminate with exit code `2`.
+Use `parse_args` for a command-line program. Use `parse` to supply arguments
+and handle help requests or errors in your own code.
 
 Use `""` when an option has no short or long spelling.
 
@@ -43,6 +43,7 @@ Use `""` when an option has no short or long spelling.
 | [get_flag](#parsedargsget_flag) | `fn get_flag self:$ParsedArgs name:$str -> bool` | Flag state |
 | [get_multi](#parsedargsget_multi) | `fn get_multi self:$ParsedArgs name:$str -> std::Option[std::List[std::String]]` | Repeatable values |
 | [new](#argparsernew) | `fn new -> ArgParser` | Parser named from argument `0` |
+| [parse](#argparserparse) | `fn parse self:$ArgParser arguments:std::Iter[std::String] -> std::Result[ParseOutcome std::String]` | Parse supplied text without printing or exiting |
 | [parse_args](#argparserparse_args) | `fn parse_args self:$ArgParser -> ParsedArgs` | Parse process arguments without changing definitions |
 
 ### ArgParser::add_flag
@@ -118,13 +119,37 @@ fn new -> ArgParser
 
 `new` creates a parser named from process argument `0`.
 
+### ArgParser::parse
+
+```text
+fn parse self:$ArgParser arguments:std::Iter[std::String] -> std::Result[ParseOutcome std::String]
+```
+
+Supply one owned string per argument, omitting the program name. For example,
+pass `{ str::to_str } ["-v", "main.casa"].iter.map` or use `into_iter` on a
+`std::List[std::String]`. The parser consumes the iterator and stops at the
+first help request or error. You can reuse the same parser for another input.
+
+| Result | Meaning |
+|---|---|
+| `Ok(ParseOutcome::Parsed(arguments))` | Parsed values, with repeated options in input order |
+| `Ok(ParseOutcome::Help)` | A request for `-h` or `--help` |
+| `Error(message)` | A usage error message without the program name or usage line |
+
+An option that takes a value consumes the next argument even if it looks like
+a flag. A terminal flag waives required positionals but still allows the parser
+to report unknown flags. See the [supplied arguments example](../examples/argparse_input.casa).
+
 ### ArgParser::parse_args
 
 ```text
 fn parse_args self:$ArgParser -> ParsedArgs
 ```
 
-`parse_args` parses process arguments without changing the parser definitions.
+`parse_args` reads process arguments and calls `parse`. On success it returns
+the parsed arguments. It prints help to standard output and exits with status
+`0` on a help request. It prints usage and the error message to standard
+error and exits with status `2` on invalid input.
 
 ## JSON
 

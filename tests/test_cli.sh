@@ -29,6 +29,23 @@ if matches_filter version "$@"; then
     grep -q 'unrecognized arguments: --unknown' "$CLI_TMP/version_out"
 fi
 
+if matches_filter argparse "$@"; then
+    matched=true
+    for flag in -h --help; do
+        "$COMPILER" "$flag" --unknown >"$CLI_TMP/help" 2>"$CLI_TMP/error"
+        grep -q '^usage: ' "$CLI_TMP/help"
+        [ ! -s "$CLI_TMP/error" ]
+    done
+    for flag in -o -L; do
+        status=0
+        "$COMPILER" "$flag" >"$CLI_TMP/stdout" 2>"$CLI_TMP/error" || status=$?
+        [ "$status" -eq 2 ]
+        [ ! -s "$CLI_TMP/stdout" ]
+        grep -q '^usage: ' "$CLI_TMP/error"
+        grep -q "error: argument $flag: expected one argument$" "$CLI_TMP/error"
+    done
+fi
+
 if matches_filter verbose "$@"; then
     matched=true
     for flag in -v --verbose; do
