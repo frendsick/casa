@@ -1852,19 +1852,37 @@ impl Node {
     }
 }
 
+enum CallScope {
+    Reachable
+    Recipe
+    Cleanup($fn[$common::Type $common::Location])
+}
+
 impl Body {
-    # Recipe validation checks all source calls, even after an unconditional exit.
+    # Recipe validation includes calls in dead source and compiler-called cleanup.
     pub fn visit_calls self:$Body visitor:$fn[$Callable $common::Location] {
-        true visitor self.walk_calls
+        CallScope::Recipe visitor self.walk_calls
+    }
+
+    pub fn visit_drops self:$Body visit_drop:$fn[$common::Type $common::Location] {
+        visit_drop CallScope::Cleanup { drop drop } self.walk_calls
+        {
+            = facts: $OperationFacts
+            if facts.effects std::Option::Some(effects) is then
+                for event in effects.cleanups.iter do
+                    facts.origin event.typ visit_drop exec
+                done
+            fi
+        } self.visit_facts
     }
 
     pub fn visit_reachable_calls self:$Body visitor:$fn[$Callable $common::Location] {
-        false visitor self.walk_calls
+        CallScope::Reachable visitor self.walk_calls
     }
 
-    fn walk_calls self:$Body visitor:$fn[$Callable $common::Location] include_unreachable:bool {
+    fn walk_calls self:$Body visitor:$fn[$Callable $common::Location] scope:$CallScope {
         for node in self.nodes.iter do
-            include_unreachable visitor node.walk_calls
+            scope visitor node.walk_calls
         done
     }
 }
@@ -2253,41 +2271,44 @@ impl Leaf {
 }
 
 impl Node {
-    fn walk_calls self:$Node visitor:$fn[$Callable $common::Location] include_unreachable:bool {
+    fn walk_calls self:$Node visitor:$fn[$Callable $common::Location] scope:$CallScope {
         self match
             Node::Unreachable(source) => {
-                if include_unreachable ! then
-                    return
-                fi
-                for site in source.calls.iter do
-                    site.origin site.call visitor exec
-                done
+                scope match
+                    CallScope::Reachable => {}
+                    CallScope::Recipe => {
+                        for site in source.calls.iter do
+                            site.origin site.call visitor exec
+                        done
+                    }
+                    CallScope::Cleanup(visit_drop) => visit_drop source.visit_drops
+                end
             }
             Node::Leaf(leaf) => {
-                visitor leaf.facts.origin leaf.action.visit_calls
+                scope visitor leaf.facts.origin leaf.action.visit_calls
             }
             Node::Conditional(conditional) => {
                 for branch in conditional.branches.iter do
-                    include_unreachable visitor branch.condition.walk_calls
-                    include_unreachable visitor branch.consequent.walk_calls
+                    scope visitor branch.condition.walk_calls
+                    scope visitor branch.consequent.walk_calls
                 done
                 if conditional.alternative std::Option::Some(alternative) is then
-                    include_unreachable visitor alternative.body.walk_calls
+                    scope visitor alternative.body.walk_calls
                 fi
             }
             Node::Loop(loop) => {
-                include_unreachable visitor loop.condition.walk_calls
-                include_unreachable visitor loop.body.walk_calls
+                scope visitor loop.condition.walk_calls
+                scope visitor loop.body.walk_calls
             }
             Node::Match(match_body) => {
                 for arm in match_body.arms.iter do
-                    include_unreachable visitor arm.guard.walk_calls
-                    include_unreachable visitor arm.body.walk_calls
+                    scope visitor arm.guard.walk_calls
+                    scope visitor arm.body.walk_calls
                 done
             }
-            Node::Region(region) => include_unreachable visitor region.body.walk_calls
-            Node::Array(compound) => include_unreachable visitor compound.body.walk_calls
-            Node::Group(compound) => include_unreachable visitor compound.body.walk_calls
+            Node::Region(region) => scope visitor region.body.walk_calls
+            Node::Array(compound) => scope visitor compound.body.walk_calls
+            Node::Group(compound) => scope visitor compound.body.walk_calls
         end
     }
 }
@@ -2332,6 +2353,17 @@ impl common::ScalarInput {
 }
 
 impl Unreachable {
+    fn visit_drops self:$Unreachable visit_drop:$fn[$common::Type $common::Location] {
+        for occurrence in self.occurrences.iter do
+            if
+                occurrence.value OccurrenceValue::Drop is
+                occurrence.type_hint std::Option::Some(typ) is &&
+            then
+                occurrence.location typ visit_drop exec
+            fi
+        done
+    }
+
     fn settle_facts
         self:$Unreachable
         verified:mut$std::Set[i64]
@@ -2351,9 +2383,19 @@ impl Unreachable {
 }
 
 impl Action {
-    fn visit_calls self:$Action origin:$common::Location visitor:$fn[$Callable $common::Location] {
+    fn visit_calls
+        self:$Action
+        origin:$common::Location
+        visitor:$fn[$Callable $common::Location]
+        scope:$CallScope
+    {
         self match
             Action::Call(call) | Action::Closure(call) => origin call visitor exec
+            Action::Primitive(PrimitiveKind::Drop typ) | Action::DestructionFn(typ) => {
+                if scope CallScope::Cleanup(visit_drop) is then
+                    origin typ visit_drop exec
+                fi
+            }
             _ => {}
         end
     }

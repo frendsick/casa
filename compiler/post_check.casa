@@ -342,6 +342,36 @@ fn validate_aggregate_expansions
     true
 }
 
+fn get_drop_children typ:$common::Type store:$common::SymbolStore -> std::List[common::Type] {
+    std::List[common::Type]::new = children
+    if typ common::Type::Generic(generic) is else
+        children return
+    fi
+    if typ.array_parameters std::Option::Some(parameters) is then
+        parameters.element.clone children.push
+    elif generic.base store.structs.get std::Option::Some(shape) is then
+        shape.type_vars typ common::aggregate_type_bindings = bindings
+        for member in shape.members.iter do
+            bindings member.typ.substitute children.push
+        done
+    elif generic.base store.enums.get std::Option::Some(shape) is then
+        shape.type_vars typ common::aggregate_type_bindings = bindings
+        for variant in shape.variant_types.iter do
+            for member in variant.second.iter do
+                bindings member.substitute children.push
+            done
+        done
+    fi
+    children
+}
+
+# Trait dispatch can expose a cleanup dependency only after substitution.
+struct ActiveCleanup {
+    name:  std::String
+    typ:   common::Type
+    depth: u64
+}
+
 # Specialization owns its traversal state and updates only explicit dependencies.
 struct SemanticSpecializer {
     store:       mut$common::SymbolStore
@@ -349,6 +379,8 @@ struct SemanticSpecializer {
     diagnostics: mut$error::Diagnostics
     processed:   std::Set[std::String]
     drop_types:  std::Set[common::Type]
+    cleanups:    std::List[ActiveCleanup]
+    dispatches:  std::List[common::Location]
 }
 
 impl SemanticSpecializer {
@@ -444,11 +476,40 @@ impl SemanticSpecializer {
         fi
     }
 
+    # Nested values such as List[List[T]] can require the same cleanup
+    # declaration for their elements. Only check edges hidden by trait dispatch.
+    fn validate_cleanup_dispatch self:mut$SemanticSpecializer typ:$common::Type -> bool {
+        if self.dispatches.is_empty self.cleanups.is_empty || then
+            true return
+        fi
+        if self.store typ common::find_drop_function_name std::Option::Some(name) is else
+            true return
+        fi
+        for active in self.cleanups.iter do
+            if active.depth self.dispatches.length == active.name name != || typ active.typ.eq || then
+                continue
+            fi
+            active.depth self
+                .dispatches
+                .get
+                .unwrap = origin
+            origin.file.as_str = file
+            file name.as_str self.store.format_name_for_source = method
+            file active.typ self.store.format_type_for_source = previous
+            file typ self.store.format_type_for_source = current
+            origin f"Polymorphic recursion changes the type arguments of `{method}`: `{previous}` becomes `{current}` through a trait call"
+            common::ErrorKind::TypeMismatch self.diagnostics.record_error_string
+            false return
+        done
+        true
+    }
+
     fn visit_drop_type self:mut$SemanticSpecializer typ:$common::Type {
         if typ.has_unresolved_type_var typ.is_borrow || then
             return
         fi
-        if typ self.drop_types.has then
+        # A previous independent specialization must not hide a changed binding.
+        if typ self.validate_cleanup_dispatch ! typ self.drop_types.has || then
             return
         fi
         typ.clone self.drop_types.add
@@ -459,39 +520,14 @@ impl SemanticSpecializer {
                 .unwrap = declaration
             declaration typ function_receiver_bindings = bindings
             common::empty_location bindings name.as_str self.select_target = target
+            self.dispatches.length typ.clone name ActiveCleanup self.cleanups.push
             target.as_str self.visit_function
+            self
+                .cleanups
+                .pop
+                .unwrap drop
         fi
-        std::List[common::Type]::new = children
-        typ match
-            common::Type::Generic(generic) => generic
-            _ => return
-        end = generic
-        if typ.array_parameters std::Option::Some(parameters) is then
-            parameters.element.clone children.push
-        elif
-            generic.base.as_str self
-                .store
-                .structs
-                .get_str std::Option::Some(shape) is
-        then
-            shape.type_vars typ common::aggregate_type_bindings = bindings
-            for member in shape.members.iter do
-                bindings member.typ.substitute children.push
-            done
-        elif
-            generic.base.as_str self
-                .store
-                .enums
-                .get_str std::Option::Some(shape) is
-        then
-            shape.type_vars typ common::aggregate_type_bindings = bindings
-            for variant in shape.variant_types.iter do
-                for member in variant.second.iter do
-                    bindings member.substitute children.push
-                done
-            done
-        fi
-        for child in children.iter do
+        for child in self.store typ get_drop_children.iter do
             child self.visit_drop_type
         done
     }
@@ -540,6 +576,16 @@ impl SemanticSpecializer {
             else
                 call semantic_body::Action::Call
             fi = leaf.action
+            leaf
+                .facts
+                .origin
+                .clone self.dispatches.push
+            leaf self.visit_leaf
+            self
+                .dispatches
+                .pop
+                .unwrap drop
+            return
         fi
         leaf.action match
             semantic_body::Action::Enum(_ typ) => leaf.facts.origin typ self.validate_constructor_type
@@ -621,6 +667,161 @@ impl SemanticSpecializer {
     }
 }
 
+# A recipe can drop a type parameter directly, or through another generic
+# function. Resolve those drops at each call site, where the argument is known.
+struct RecipeDrops {
+    parameters: std::Set[std::String]
+    calls:      std::List[semantic_body::CallSite]
+    visited:    std::Set[common::Type]
+}
+
+impl RecipeDrops {
+    fn new -> RecipeDrops {
+        std::Set[common::Type]::new std::List[semantic_body::CallSite]::new
+        std::Set[std::String]::new RecipeDrops
+    }
+
+    fn collect
+        self:mut$RecipeDrops
+        typ:$common::Type
+        origin:$common::Location
+        store:$common::SymbolStore
+    {
+        if typ common::Type::TypeVar(parameter) is then
+            parameter.clone self.parameters.add
+            return
+        fi
+        if typ common::Type::Generic(generic) is else
+            return
+        fi
+        if typ self.visited.has then
+            return
+        fi
+        typ.clone self.visited.add
+        if store typ common::find_drop_function_name std::Option::Some(name) is then
+            name.as_str store.get_function.unwrap = declaration
+            declaration typ function_receiver_bindings name semantic_body::Callable = call
+            origin.clone call semantic_body::CallSite self.calls.push
+        fi
+        # The aggregate expansion check handles recursive fields that would
+        # otherwise make the symbolic traversal itself unbounded.
+        if generic.base store.expanding_aggregates.has then
+            return
+        fi
+        for child in store typ get_drop_children.iter do
+            store origin child self.collect
+        done
+    }
+
+    fn collect_arguments
+        self:mut$RecipeDrops
+        call:$semantic_body::Callable
+        origin:$common::Location
+        parameters:$std::Map[std::String std::Set[std::String]]
+        store:$common::SymbolStore
+    {
+        if call.name parameters.get std::Option::Some(dropped) is else
+            return
+        fi
+        for parameter in dropped.iter do
+            if parameter call.substitutions.get std::Option::Some(argument) is then
+                store origin argument self.collect
+            fi
+        done
+    }
+
+    fn propagate
+        self:mut$RecipeDrops
+        body:$semantic_body::Body
+        parameters:$std::Map[std::String std::Set[std::String]]
+        store:$common::SymbolStore
+    {
+        {
+            = call: $semantic_body::Callable
+            = origin: $common::Location
+            store parameters origin call self.collect_arguments
+        } body.visit_calls
+        0 = index: u64
+        while index self.calls.length < do
+            index self
+                .calls
+                .get
+                .unwrap
+                .clone = site
+            store parameters site.origin site.call self.collect_arguments
+            1 += index
+        done
+    }
+}
+
+struct RecipeDependencies {
+    checks: $semantics::SemanticChecks
+    drops:  std::Map[std::String RecipeDrops]
+}
+
+impl RecipeDependencies {
+    fn new
+        names:$std::List[std::String]
+        checks:$semantics::SemanticChecks
+        store:$common::SymbolStore
+    -> RecipeDependencies {
+        std::Map[std::String RecipeDrops]::new = drops
+        std::Map[std::String std::Set[std::String]]::new = parameters
+        for name in names.iter do
+            if name.as_str checks.find_body std::Option::Some(body) is else
+                continue
+            fi
+            RecipeDrops::new = recipe
+            {
+                = typ: $common::Type
+                = origin: $common::Location
+                store origin typ recipe.collect
+            } body.visit_drops
+            name.as_str store.get_function.unwrap = declaration
+            for capture in declaration.captures.iter do
+                store declaration.location capture.typ recipe.collect
+            done
+            if recipe.parameters.is_empty ! then
+                recipe.parameters.clone name.clone parameters.set
+            fi
+            recipe name.clone drops.set
+        done
+        # Each iteration either discovers another dropped parameter or stops.
+        parameters.is_empty ! = changed
+        while changed do
+            false = changed
+            for name in names.iter do
+                if name drops.get_mut std::Option::Some(recipe) is else
+                    continue
+                fi
+                recipe.parameters.length = previous
+                name.as_str checks.find_body.unwrap = body
+                store parameters body recipe.propagate
+                if previous recipe.parameters.length != then
+                    recipe.parameters.clone name.clone parameters.set
+                    true = changed
+                fi
+            done
+        done
+        drops checks RecipeDependencies
+    }
+
+    fn visit_calls
+        self:$RecipeDependencies
+        name:$str
+        visitor:$fn[$semantic_body::Callable $common::Location]
+    {
+        if name self.checks.find_body std::Option::Some(body) is then
+            visitor body.visit_calls
+        fi
+        if name self.drops.get_str std::Option::Some(recipe) is then
+            for site in recipe.calls.iter do
+                site.origin site.call visitor exec
+            done
+        fi
+    }
+}
+
 # Tarjan's traversal assigns each recipe to its strongly connected component.
 # Edges between components cannot participate in recursive binding changes.
 struct RecipeCycleGraph {
@@ -637,7 +838,7 @@ impl RecipeCycleGraph {
         std::Map[std::String u64]::new RecipeCycleGraph
     }
 
-    fn visit self:mut$RecipeCycleGraph name:$str checks:$semantics::SemanticChecks -> u64 {
+    fn visit self:mut$RecipeCycleGraph name:$str recipes:$RecipeDependencies -> u64 {
         if name self.indices.get_str std::Option::Some(index) is then
             index copy return
         fi
@@ -645,26 +846,24 @@ impl RecipeCycleGraph {
         index name.to_str self.indices.set
         index name.to_str self.lowlinks.set
         name.to_str self.stack.push
-        if name checks.find_body std::Option::Some(body) is then
-            {
-                = call: $semantic_body::Callable
-                = origin: $common::Location
-                origin drop
-                if call.name self.components.has then
-                    return
-                fi
-                checks call.name.as_str self.visit = child
-                if
-                    name self
-                        .lowlinks
-                        .get_str
-                        .unwrap copy child >
-                then
-                    child name.to_str self.lowlinks.set
-                fi
-            } = visitor
-            visitor body.visit_calls
-        fi
+        {
+            = call: $semantic_body::Callable
+            = origin: $common::Location
+            origin drop
+            if call.name self.components.has then
+                return
+            fi
+            recipes call.name.as_str self.visit = child
+            if
+                name self
+                    .lowlinks
+                    .get_str
+                    .unwrap copy child >
+            then
+                child name.to_str self.lowlinks.set
+            fi
+        } = visitor
+        visitor name recipes.visit_calls
         name self
             .lowlinks
             .get_str
@@ -765,7 +964,7 @@ impl RecipeCycleGraph {
         self:$RecipeCycleGraph
         name:$str
         target:$str
-        checks:$semantics::SemanticChecks
+        recipes:$RecipeDependencies
         visited:mut$std::Set[std::String]
         path:mut$std::List[RecipeCycleStep]
     -> bool {
@@ -781,7 +980,6 @@ impl RecipeCycleGraph {
             .components
             .get_str
             .unwrap copy = component
-        name checks.find_body.unwrap = body
         {
             = call: $semantic_body::Callable
             = origin: $common::Location
@@ -797,11 +995,11 @@ impl RecipeCycleGraph {
                 return
             fi
             origin.clone call.clone name.to_str RecipeCycleStep path.push
-            if path visited checks target call.name.as_str self.find_path ! then
+            if path visited recipes target call.name.as_str self.find_path ! then
                 path.pop.unwrap drop
             fi
         } = visitor
-        visitor body.visit_calls
+        visitor name recipes.visit_calls
         initial_length path.length <
     }
 }
@@ -836,6 +1034,37 @@ fn report_recipe_cycle
     common::ErrorKind::TypeMismatch diagnostics.record_error_string
 }
 
+fn describe_recipe_change step:$RecipeCycleStep store:$common::SymbolStore -> std::String {
+    step
+        .origin
+        .file
+        .as_str = file
+    if
+        step
+            .call
+            .name
+            .as_str "::drop" str::ends_with
+    then
+        std::List[std::String]::new = changes
+        for
+            binding in step
+                .call
+                .substitutions
+                .iter
+        do
+            file binding.second store.format_type_for_source = argument
+            if binding.first argument != then
+                f"`{binding.first}` becomes `{argument}`" changes.push
+            fi
+        done
+        if changes.is_empty ! then
+            ", " changes.join_strings return
+        fi
+    fi
+    file store step.call.substitutions format_generic_binding_key = key
+    f"recursive binding `{key}` does not forward distinct symbolic parameters"
+}
+
 # Replay at most two closed walks on failure. Stop at the first non-renaming
 # edge so diagnostics never expand a recursively constructed type or function type.
 fn report_recipe_cycle_path
@@ -855,11 +1084,7 @@ fn report_recipe_cycle_path
     for step in path.iter do
         bindings step.call compose_recipe_bindings = composed
         if symbols composed are_recipe_bindings_injective ! then
-            step
-                .origin
-                .file
-                .as_str store step.call.substitutions format_generic_binding_key = key
-            f"recursive binding `{key}` does not forward distinct symbolic parameters" = change
+            store step describe_recipe_change = change
             store diagnostics change.as_str index path report_recipe_cycle
             true return
         fi
@@ -887,7 +1112,7 @@ fn report_recipe_cycle_path
 # Predecessors retain diagnostic paths without copying a full path per recipe.
 struct RecipeCycleValidator {
     graph:       $RecipeCycleGraph
-    checks:      $semantics::SemanticChecks
+    recipes:     $RecipeDependencies
     diagnostics: mut$error::Diagnostics
     store:       $common::SymbolStore
     bindings:    std::Map[std::String std::Map[std::String common::Type]]
@@ -923,20 +1148,20 @@ impl RecipeCycleValidator {
         false = self.valid
         std::Set[std::String]::new = visited
         std::List[RecipeCycleStep]::new = returning
-        if returning visited self.checks self.root.as_str call.name.as_str self.graph.find_path ! then
+        if returning visited self.recipes self.root.as_str call.name.as_str self.graph.find_path ! then
             "A recipe component must contain a return path" panic
         fi
         source self.path_to = incoming
         origin.clone call.clone source.to_str RecipeCycleStep incoming.push
         returning.clone incoming.append
-        if self.store self.diagnostics self.checks incoming report_recipe_cycle_path then
+        if self.store self.diagnostics self.recipes.checks incoming report_recipe_cycle_path then
             return
         fi
         # The incoming walk preserves the root. The stored path must then differ
         # around the same return path, since both maps are injective renamings.
         call.name.as_str self.path_to = previous
         returning previous.append
-        if self.store self.diagnostics self.checks previous report_recipe_cycle_path ! then
+        if self.store self.diagnostics self.recipes.checks previous report_recipe_cycle_path ! then
             "Conflicting recipe bindings must change a cycle" panic
         fi
     }
@@ -947,10 +1172,7 @@ impl RecipeCycleValidator {
         bindings:$std::Map[std::String common::Type]
     {
         bindings.clone name.to_str self.bindings.set
-        name self
-            .checks
-            .find_body
-            .unwrap = body
+        self.recipes = recipes: $RecipeDependencies
         {
             = call: $semantic_body::Callable
             = origin: $common::Location
@@ -980,7 +1202,7 @@ impl RecipeCycleValidator {
             origin.clone call.clone name.to_str RecipeCycleStep call.name.clone self.parents.set
             composed call.name.as_str self.validate
         } = visitor
-        visitor body.visit_calls
+        visitor name recipes.visit_calls
     }
 }
 
@@ -993,6 +1215,7 @@ pub fn validate_checked_declarations
     RecipeCycleGraph::new = graph
     std::Map[i64 std::String]::new = roots
     store.get_function_names = names
+    store checks names RecipeDependencies::new = recipes
     for name in names.iter do
         name.as_str store.get_function.unwrap = declaration
         if
@@ -1006,10 +1229,15 @@ pub fn validate_checked_declarations
         then
             continue
         fi
-        if name.as_str checks.find_body.is_none then
+        if
+            name.as_str recipes
+                .checks
+                .find_body
+                .is_none
+        then
             continue
         fi
-        checks name.as_str graph.visit drop
+        recipes name.as_str graph.visit drop
         name graph
             .components
             .get
@@ -1029,7 +1257,7 @@ pub fn validate_checked_declarations
         declaration.stack_effect rules::identity_generic_bindings = bindings
         RecipeCycleValidator {
             graph: graph
-            checks: checks
+            recipes: recipes
             diagnostics: diagnostics
             store: store
             bindings: std::Map[std::String std::Map[std::String common::Type]]::new
@@ -1054,8 +1282,15 @@ pub fn specialize
             if diagnostics store std::Option[$common::Function]::None body validate_aggregate_expansions ! then
                 body semantics::AnalysisBody::RejectedChecked
             else
-                std::Set[common::Type]::new std::Set[std::String]::new diagnostics checks store
-                SemanticSpecializer = specializer
+                SemanticSpecializer {
+                    store: store
+                    checks: checks
+                    diagnostics: diagnostics
+                    processed: std::Set[std::String]::new
+                    drop_types: std::Set[common::Type]::new
+                    cleanups: std::List[ActiveCleanup]::new
+                    dispatches: std::List[common::Location]::new
+                } = specializer
                 body specializer.visit_body
                 body semantics::AnalysisBody::Checked
             fi
