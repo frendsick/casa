@@ -1492,7 +1492,7 @@ struct ReceiverAliases {
 # A copied field keeps only its payload loans. A borrowed field also keeps
 # the precise path through a local exclusive borrow.
 fn project_getter_origins
-    shared_origins:$std::Option[std::List[Origin]]
+    sources:$ReturnOriginSources
     projected_place:$std::Option[Place]
     receiver_aliases:$ReceiverAliases
     projected_aliases:mut$std::List[Place]
@@ -1501,7 +1501,7 @@ fn project_getter_origins
     mutable_payload:bool
 -> std::Option[std::List[Origin]] {
     std::Option[std::List[Origin]]::None = origins
-    if shared_origins std::Option::Some(current_origins) is else
+    if sources.shared std::Option::Some(current_origins) is else
         origins return
     fi
     for origin in current_origins.iter do
@@ -1509,22 +1509,34 @@ fn project_getter_origins
             field receiver_aliases.places projected_place origin.project_receiver_borrow
             std::Option::Some(projected) is
         then
-            if duplicable ! then
-                projected.clone projected_aliases.push
-                # A call borrowing this same input also keeps it whole (ADR-0108).
-                if receiver_aliases.opaque_aliases origin.has_source_in then
-                    false origin.with_capability origins append_origin = origins
-                fi
-                false false origin.kind copy projected Origin origins append_origin = origins
+            if duplicable then
+                continue
             fi
-            continue
+            projected.clone projected_aliases.push
+            false false origin.kind copy projected Origin origins append_origin = origins
+            # A call borrowing this same input also keeps it whole (ADR-0108).
+            if receiver_aliases.opaque_aliases origin.has_source_in ! then
+                continue
+            fi
         elif projected_place std::Option::Some(place) is then
             if origin.kind OriginKind::Place is place origin.place.contains && then
                 continue
             fi
         fi
-        false origin.with_capability = adjusted
-        if adjusted.kind OriginKind::Place is ! mutable_payload ! && then
+        # The getter takes a shared receiver. A field view still holds each
+        # exclusive parent loan until its consumer requests shared access.
+        if
+            origin.kind OriginKind::Place is origin.kind OriginKind::LocalReborrow(_) is ||
+            duplicable ! && sources.exclusive std::Option::Some(parents) is &&
+        then
+            parents origin.has_source_in
+        else
+            false
+        fi = exclusive
+        exclusive origin.with_capability = adjusted
+        # Keeping an input loaned does not make it a destination for writes
+        # through a field with no mutable payload.
+        if adjusted.kind OriginKind::Place is ! exclusive || mutable_payload ! && then
             false = adjusted.mutable_payload
         fi
         adjusted origins append_origin = origins
@@ -1735,8 +1747,8 @@ impl TypedValue {
         places
     }
 
-    # Only the argument's own reborrow follows its destination access.
-    # Shared loans carried in the payload must stay shared.
+    # A shared reborrow weakens its parent loans. Any later exclusive use
+    # keeps the original binding live. Stored shared loans stay shared.
     fn set_reborrow_access
         self:$TypedValue
         origins:mut$std::Option[std::List[Origin]]
@@ -1746,7 +1758,9 @@ impl TypedValue {
             return
         fi
         for source in items.iter_mut do
-            if source.kind OriginKind::LocalReborrow(_) is then
+            if exclusive ! self.capability ValueCapability::Exclusive is && then
+                false = source.exclusive
+            elif source.kind OriginKind::LocalReborrow(_) is then
                 if source.place self.has_borrow_place then
                     exclusive = source.exclusive
                 fi
@@ -7000,7 +7014,7 @@ impl TypeChecker {
         projected_place:$std::Option[Place]
         receiver_aliases:ReceiverAliases
         receiver_capability:$ValueCapability
-        shared_origins:$std::Option[std::List[Origin]]
+        sources:$ReturnOriginSources
         function_opt:mut$std::Option[common::Function]
     {
         if field std::Option::Some(field_name) is else
@@ -7074,7 +7088,7 @@ impl TypeChecker {
             .unwrap = value
 
         mutable_payload duplicable field_name.as_str value.borrow_aliases receiver_aliases
-        projected_place shared_origins project_getter_origins = origins
+        projected_place sources project_getter_origins = origins
         if duplicable then
             if origins.is_some then
                 origins = value.origins.live
@@ -8372,7 +8386,7 @@ impl TypeChecker {
                     return_type self.stack_push_type
                 fi
             done
-            function_opt shared_origins receiver_capability receiver_aliases projected_place
+            function_opt return_origin_sources receiver_capability receiver_aliases projected_place
             getter_use field self.finish_struct_getter
             return
         fi
@@ -8454,7 +8468,7 @@ impl TypeChecker {
                 cleanup_mode origins value.apply_return_origins
             fi
         done
-        function_opt shared_origins receiver_capability receiver_aliases projected_place
+        function_opt return_origin_sources receiver_capability receiver_aliases projected_place
         getter_use field self.finish_struct_getter
     }
 }
