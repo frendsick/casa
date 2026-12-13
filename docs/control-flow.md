@@ -154,8 +154,8 @@ fi
 The payload binding follows the subject capability. An owned subject gives an
 owned binding for a non-`Copy` payload and is consumed only when the check
 succeeds. A `$T` subject gives a shared payload borrow. A `mut$T` subject gives
-an exclusive payload borrow. A `Copy` payload is copied and does not consume
-the subject.
+an [exclusive payload borrow](#exclusive-pattern-bindings) as soon as the
+pattern matches. A `Copy` payload is copied and does not consume the subject.
 
 The original owner stays available in `else` and on other unmatched paths. It
 is unavailable after `fi` if a continuing matched path moved its payload. A
@@ -262,6 +262,38 @@ in the subject and are not destroyed.
 
 Literal patterns work with booleans, integers, characters, and strings. `_`
 matches any remaining value.
+
+## Exclusive pattern bindings
+
+When a `match` or `is` pattern binds a field exclusively, use the binding for
+new reads and writes to that field. This rule applies from the moment the
+pattern matches through the last use of the binding.
+
+```casa
+struct Counter { value:i64 }
+struct Pair { left:Counter right:Counter }
+
+fn reset_left pair:mut$Pair {
+    pair match
+        Pair { left: counter } => {
+            pair.right.value print
+            counter.value print
+            0 = counter.value
+            pair.left.value print
+        }
+    end
+}
+```
+
+The first print can read `pair.right` because `counter` borrows only
+`pair.left`. Replacing `counter.value` in the second print with
+`pair.left.value` would start a conflicting borrow, even though the read
+finishes before the write. The last print can use `pair.left` again because
+the assignment was the last use of `counter`.
+
+You can still read through a shared borrow of `pair.left` that you took
+before the match. Finish using that borrow before writing through `counter`.
+The same restriction applies to a shared borrow taken through `counter`.
 
 ## Nested patterns and alternatives
 
