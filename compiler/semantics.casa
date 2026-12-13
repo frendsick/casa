@@ -6705,10 +6705,73 @@ impl TypeChecker {
         message
     }
 
-    # A local borrow or a stored exclusive field can reach another binding's
-    # storage. Only projected loans of the receiver type can be that storage.
-    # Separating multiple same-type candidates in one holder would require
-    # recording the origin of each stored field independently.
+    # Resolve each candidate independently. A field holding an exclusive
+    # borrow points outside its holder, possibly through another stored field.
+    fn include_stored_targets
+        self:$TypeChecker
+        storage:$BorrowStorage
+        typ:$common::Type
+        remaining:u64
+        places:mut$std::List[Place]
+    -> bool {
+        if storage.inputs std::Option::Some(inputs) is then
+            for input in inputs.iter do
+                if places remaining typ input.place self.include_stored_target ! then
+                    false return
+                fi
+            done
+        elif storage.opaque then
+            false return
+        fi
+        for path in storage.places.iter do
+            if places remaining typ path self.include_stored_target ! then
+                false return
+            fi
+        done
+        true
+    }
+
+    fn include_stored_target
+        self:$TypeChecker
+        path:$Place
+        typ:$common::Type
+        remaining:u64
+        places:mut$std::List[Place]
+    -> bool {
+        # A call may return a field of an input without naming it.
+        # Its whole holder then contributes every compatible loan.
+        if path.fields.is_empty then
+            if path.binding.as_str self.scope.lookup std::Option::Some(owner) is then
+                owner typ.dereference.eq return
+            fi
+            false return
+        fi
+        std::List[Place]::new = holders
+        holders path.clone self.resolve_field match
+            FieldTarget::Known(_ targets) | FieldTarget::Follow(targets) => {
+                if targets.has_targets ! then
+                    holders.pop.unwrap = target
+                    if target self.resolve_projected_members std::Option::Some(members) is else
+                        false return
+                    fi
+                    members.pop.unwrap = member
+                    if member.typ typ.dereference.eq ! then
+                        false return
+                    fi
+                    target places.push
+                    true return
+                fi
+                if holders.length remaining >= then
+                    false return
+                fi
+                places remaining holders.length - typ targets self.include_stored_targets
+            }
+            FieldTarget::Possible(_) => {
+                false
+            }
+        end
+    }
+
     fn include_receiver_projections
         self:$TypeChecker
         receiver:$TypedValue
@@ -6717,21 +6780,14 @@ impl TypeChecker {
         if receiver.type_value.is_exclusive_borrow ! then
             return
         fi
-        if receiver.place std::Option::Some(place) is then
-            place.binding
-        elif receiver.borrow_aliases.length 1 == then
-            0 receiver
-                .borrow_aliases
-                .get
-                .unwrap
-                .binding
-        else
-            return
-        fi = name: $std::String
-        if name.as_str self.ownership.find_binding_loans std::Option::Some(binding) is else
-            return
-        fi
-        if binding.origins.live std::Option::Some(loans) is else
+        receiver self.ownership.exclusive_storage = storage
+        places self
+            .ownership
+            .binding_loans
+            .length receiver.type_value storage self.include_stored_targets = resolved
+        # A call can hide the field mapping. Keep every compatible loan in
+        # that case. Local aliases also need their original diagnostic path.
+        if receiver.origins.live std::Option::Some(loans) is else
             return
         fi
         for loan in loans.iter do
@@ -6747,7 +6803,7 @@ impl TypeChecker {
                 if self.ownership.binding_loans loan.is_current_reborrow ! then
                     continue
                 fi
-            elif loan.kind OriginKind::Place is ! then
+            elif resolved loan.kind OriginKind::Place is ! || then
                 continue
             fi
             if loan.place self.resolve_projected_members std::Option::Some(members) is then
