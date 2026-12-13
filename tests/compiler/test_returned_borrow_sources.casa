@@ -601,6 +601,7 @@ fn test_pattern_alias_paths {
     f"{owned} wrap = alias:mut$Wrap {pattern}" = direct
     conflict f"{direct} wrap.child.left change shared inspect \} end".as_str rejects
     f"{direct} wrap.child.right change shared inspect \} end".as_str accepts
+    f"{owned} wrap = first:mut$Wrap first = alias {pattern} wrap.child.right change shared inspect \} end".as_str accepts
     f"fn lend item:mut$Wrap -> mut$Wrap \{ item \} {owned} wrap lend = alias {pattern}" = opaque
     "Cannot borrow `wrap.child.right` exclusively while it is borrowed"
     f"{opaque} wrap.child.right change shared inspect \} end".as_str rejects
@@ -773,6 +774,126 @@ fn test_mixed_borrow_joins {
     f"{loop} if true then x edit else {direct} fi done drop \}".as_str accepts
     "Loop back-edge changes borrowed stack storage"
     f"{loop} if true then y edit else {direct} fi done drop \}".as_str rejects
+}
+
+fn test_joined_pattern_targets {
+    "joined_pattern_targets" test::test_start
+    "struct Pair { left:Owner right:Owner } struct Wrap { child:Pair } fn view item:$Owner -> $Owner { item } fn edit item:mut$Wrap -> mut$Wrap { item } fn use x:mut$Wrap y:mut$Wrap {"
+    = setup
+    for selection in ["if true then x else y fi", "y while true do drop x break done"].iter do
+        f"{selection} match Wrap \{ child:pair \} => \{" = arm
+        for owner in ["x", "y"].iter do
+            f"{setup} {owner}.child.left view = held {arm}" = earlier
+            "Cannot borrow `pair.left` exclusively while it is borrowed"
+            f"{earlier} pair.left change held inspect \} end \}".as_str rejects
+            f"{earlier} pair.right change held inspect \} end \}".as_str accepts
+            f"{setup} {arm} pair.left view = held" = later
+            f"Cannot borrow `{owner}.child.left` exclusively while it is borrowed".as_str
+            f"{later} {owner}.child.left change held inspect \} end \}".as_str rejects
+            f"{later} {owner}.child.right change held inspect \} end \}".as_str accepts
+        done
+    done
+
+    for selection in ["if true then x else y edit fi", "if true then y edit else x fi"].iter do
+        f"{setup} {selection} match Wrap \{ child:pair \} => \{ pair.left view = held" = mixed
+        "Cannot borrow `y.child.right` exclusively while it is borrowed"
+        f"{mixed} y.child.right change held inspect \} end \}".as_str rejects
+        f"{mixed} x.child.right change held inspect \} end \}".as_str accepts
+    done
+
+    "struct Pair { left:Owner right:Owner } enum Item { Some(Pair) } struct Box { choice:Item } fn view item:$Owner -> $Owner { item } fn use box:mut$Box { box match Box { choice:Item::Some(pair) } => { pair.left view = held" = payload
+    "box match Box { choice:Item::Some(Pair { left:item }) } => { 7 = item.value } end" = replace
+    "Cannot borrow `item.value` exclusively while it is borrowed"
+    f"{payload} {replace} held inspect \} end \}".as_str rejects
+    f"{payload} held inspect {replace} \} end \}".as_str accepts
+}
+
+fn test_joined_alias_scopes {
+    "joined_alias_scopes" test::test_start
+    "struct Pair { left:Owner right:Owner } struct Wrap { child:Pair } fn edit item:mut$Wrap -> mut$Wrap { item } fn view item:$Owner -> $Owner { item } fn use { 1 Owner 2 Owner Pair Wrap = x 3 Owner 4 Owner Pair Wrap = y 5 Owner 6 Owner Pair Wrap = z"
+    = setup
+    for
+        selection in [
+            "if true then x = a:mut$Wrap a else y = a:mut$Wrap a fi",
+            "if true then x = a:$Wrap a else y = a:$Wrap a fi",
+            "y edit while true do drop x = a:mut$Wrap a break done",
+            "while x = a:mut$Wrap a false do drop done",
+        ].iter
+    do
+        f"{setup} {selection} z = a:mut$Wrap" = rebound
+        f"{rebound} match Wrap \{ child:p \} => \{ p.left view = held" = arm
+        "Cannot borrow `x.child.left` exclusively while it is borrowed"
+        f"{arm} x.child.left change held inspect \} end \}".as_str rejects
+        f"{arm} a.child.left change held inspect \} end \}".as_str accepts
+        f"{rebound} = chosen chosen.child.left view = held a.child.left change held inspect \}".as_str accepts
+    done
+}
+
+fn test_joined_loan_boundaries {
+    "joined_loan_boundaries" test::test_start
+    "struct Pair { left:Owner right:Owner } fn edit item:mut$Pair -> mut$Pair { item } fn pass[T] item:mut$T -> mut$T { item }" = declarations
+    f"{declarations} fn use x:mut$Pair y:mut$Pair f:fn[mut$Pair -> mut$Pair] \{ if true then x else y fi" = joined
+    for call in ["f exec", "pass"].iter do
+        "Cannot borrow `x.right` while it is borrowed"
+        f"{joined} {call} .left = held:mut$Owner x.right inspect held change \}".as_str rejects
+        f"{joined} {call} = returned returned.left change x.right change \}".as_str accepts
+    done
+    f"fn tweak item:mut$Owner -> mut$Owner \{ item \} {joined} .left tweak = held" = projected
+    "Cannot borrow `x.left` while it is borrowed"
+    f"{projected} x.left inspect held change \}".as_str rejects
+    f"{projected} x.right inspect held change \}".as_str accepts
+    f"struct Box \{ item:mut$Pair \} {joined} Box .item" = stored
+    "Cannot borrow `x.left` while it is borrowed"
+    f"{stored} x.left change .left inspect \}".as_str rejects
+    f"{stored} .left inspect x.left change \}".as_str accepts
+
+    f"{declarations} fn use x:mut$Pair y:mut$Pair z:mut$Pair \{ x edit = a if true then y edit = a fi z edit = b if true then a else b fi .left = held:mut$Owner" = reassigned
+    "Cannot borrow `a.left` while it is borrowed"
+    f"{reassigned} a.left inspect held change \}".as_str rejects
+    f"{reassigned} a.right change held inspect \}".as_str accepts
+
+    error::Diagnostics::new = diagnostics
+    f"{OWNERS}{joined} x.left change drop \}" = source
+    diagnostics source.as_str helpers::typecheck_test_source = checked
+    checked.get_diagnostics.clone diagnostics.merge
+    source.as_str "if true" str::find.unwrap = branch
+    diagnostics "loan starts at the parameter" "loan starts here" branch helpers::assert_error_note_before
+    diagnostics "the read keeps the loan live" "later use" branch helpers::assert_error_note_after
+
+    error::Diagnostics::new = loop_errors
+    f"{OWNERS}{joined} while false do drop if true then y edit else x fi continue done drop \}" = loop
+    loop_errors loop.as_str helpers::typecheck_test_source = loop_check
+    loop_check.get_diagnostics.clone loop_errors.merge
+    loop_errors "one incompatible back-edge" 1 helpers::assert_error_count
+    loop_errors "the direct target changed" "Loop back-edge changes borrowed stack storage" helpers::assert_error_contains
+}
+
+fn test_reassigned_loan_diagnostics {
+    "reassigned_loan_diagnostics" test::test_start
+    for
+        replacement in [
+            "if true then next view = held else other view = held fi",
+            "if true then next view = held else fi",
+            "if true then else next view = held fi",
+        ].iter
+    do
+        error::Diagnostics::new = diagnostics
+        f"{OWNERS}fn view item:$Owner -> $Owner \{ item \} fn use \{ 1 Owner = original 2 Owner = next 3 Owner = other original view = held held {replacement} original drop held inspect drop \}"
+        = source
+        diagnostics source.as_str helpers::typecheck_test_source = checked
+        checked.get_diagnostics.clone diagnostics.merge
+        diagnostics "the pending read still borrows the original" 1 helpers::assert_error_count
+        diagnostics "the pending read keeps its name" "later use of `held` keeps this loan active"
+        source.as_str "if true" str::find.unwrap helpers::assert_error_note_before
+        for entry in diagnostics.entries.iter do
+            if entry error::Diagnostic::Error(failure) is then
+                for note in failure.notes.iter do
+                    "the replacement does not describe the old loan"
+                    note.message.as_str "borrow sources:" str::contains ! test::assert_true
+                done
+            fi
+        done
+    done
 }
 
 fn test_nested_field_access {
@@ -1083,6 +1204,10 @@ pub fn run_tests {
     test_joined_exclusive_borrows
     test_exclusive_call_projections
     test_mixed_borrow_joins
+    test_joined_pattern_targets
+    test_joined_alias_scopes
+    test_joined_loan_boundaries
+    test_reassigned_loan_diagnostics
     test_nested_field_access
     test_helper_field_stores
     test_opaque_helper_stores

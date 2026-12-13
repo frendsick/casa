@@ -111,28 +111,28 @@ enum ReturnCleanupMode derives std::Copy {
     AllOrigins
 }
 
-# A pattern can select a field from a direct borrow, then lend subfields
-# through its binding. A call may return the same storage but loan it whole.
+# Only a direct access can transfer a binding. A pattern can narrow the
+# parent loan of a directly assigned alias and then lend its subfields.
 enum LoanProjection derives std::Eq std::Copy {
     Whole
     Direct
+    Parent
     PatternField
 }
 
 # Storage reached through an exclusive borrow, independent of the loans in
 # its payload. A join can include both known paths and an opaque call result.
 struct BorrowStorage derives std::Clone {
-    places:     std::List[Place]
+    places: std::List[Place]
     # A returned borrow can expose whole inputs without identifying a field.
     # Do not project them or release their old loans (ADR-0108).
-    inputs:     std::Option[std::List[Origin]]
-    opaque:     bool
-    projection: LoanProjection
+    inputs: std::Option[std::List[Origin]]
+    opaque: bool
 }
 
 impl BorrowStorage {
     fn new -> BorrowStorage {
-        LoanProjection::Whole true std::Option[std::List[Origin]]::None std::List[Place]::new BorrowStorage
+        true std::Option[std::List[Origin]]::None std::List[Place]::new BorrowStorage
     }
 
     fn has_targets self:$BorrowStorage -> bool { self.inputs.is_some self.places.is_empty ! || }
@@ -156,9 +156,6 @@ impl BorrowStorage {
     }
 
     fn merge self:mut$BorrowStorage other:$BorrowStorage {
-        if self.projection other.projection != then
-            LoanProjection::Whole = self.projection
-        fi
         self.opaque other.opaque || = self.opaque
         if other.inputs.is_some then
             other.inputs self.inputs.clone merge_origins = self.inputs
@@ -172,7 +169,7 @@ impl BorrowStorage {
 
     fn same_targets self:$BorrowStorage other:$BorrowStorage -> bool {
         if
-            self.projection other.projection != self.opaque other.opaque != ||
+            self.opaque other.opaque !=
             self.places.length other.places.length != ||
             self.inputs other.inputs origins_equal ! ||
         then
@@ -256,6 +253,16 @@ impl ValueOrigins {
             live: live
             cleanup: cleanup
         }
+    }
+
+    # A call result or a stored payload retains its input loans without
+    # acquiring the direct accesses that supplied them (ADR-0108).
+    fn retain_whole_inputs self:mut$ValueOrigins {
+        if self.live std::Option::Some(loans) is then
+            for loan in loans.iter_mut do
+                LoanProjection::Whole = loan.projection
+            done
+        fi
     }
 
     # A call can supply only the union of an aggregate's loans. In a
@@ -362,10 +369,42 @@ impl ValueOrigins {
         std::Option[$OwnershipFlow]::None self.live clone_source_origins ValueOrigins::from_sources
     }
 
+    # A direct field contributes its loan only when the stack loses the place.
+    # It has no binding loan span, so keep the getter as its diagnostic source.
+    fn retain_field self:mut$ValueOrigins place:$std::Option[Place] {
+        if place std::Option::Some(field) is then
+            if field.fields.is_empty ! then
+                LoanProjection::Direct true true OriginKind::Place field.clone Origin = loan
+                loan self.live.clone append_origin = self.live
+            fi
+        fi
+    }
+
+    # The same source can reach a join both directly and through a call.
+    # A back-edge must preserve both ways of accessing it.
+    fn same_targets self:$ValueOrigins other:$ValueOrigins -> bool {
+        if other.storage self.storage.same_targets ! then
+            false return
+        fi
+        if self.live std::Option::Some(loans) is other.live std::Option::Some(incoming) is && then
+            for loan in loans.iter do
+                if incoming loan.has_compatible_projection ! then
+                    false return
+                fi
+            done
+            for loan in incoming.iter do
+                if loans loan.has_compatible_projection ! then
+                    false return
+                fi
+            done
+        fi
+        true
+    }
+
     # The next loop iteration reuses the entry state. Two fields can swap
     # their sources without changing the union for the whole struct.
     fn same_field_sources self:$ValueOrigins other:$ValueOrigins -> bool {
-        if other.storage self.storage.same_targets ! self.fields.length other.fields.length != || then
+        if self.fields.length other.fields.length != then
             false return
         fi
         for field in self.fields.iter do
@@ -375,6 +414,7 @@ impl ValueOrigins {
             if
                 incoming.live field.sources.live origins_equal !
                 incoming.cleanup field.sources.cleanup origins_equal ! ||
+                incoming field.sources.same_targets ! ||
                 incoming field.sources.same_field_sources ! ||
             then
                 false return
@@ -507,6 +547,8 @@ struct ReturnOriginSources {
 struct LoanSpan derives std::Clone {
     origin:    common::Location
     later_use: common::Location
+    # A pending read keeps its diagnostic name after its binding expires.
+    detached:  std::Option[std::String]
 }
 
 struct TypedValue derives std::Clone {
@@ -518,13 +560,6 @@ struct TypedValue derives std::Clone {
     # A compiler binding path that addresses a view without a place, such as
     # a field of a call result. Ownership checking does not use it.
     address_place:       std::Option[Place]
-    # Exclusive bindings at a join and field paths through exclusive aliases
-    # can have no single storage place. Keep their direct accesses separate
-    # from loans carried in the value's payload.
-    borrow_aliases:      std::List[Place]
-    # A direct alias can also reach the join through an opaque return.
-    # Only those aliases keep the whole input loan when reading a field.
-    opaque_aliases:      std::List[Origin]
     # Only direct reads on every path can lend the binding to a later call.
     # A returned borrow may carry exactly the same origins.
     direct_read:         bool
@@ -557,6 +592,8 @@ struct LoanConflict derives std::Clone {
     binding:   std::Option[std::String]
     origin:    std::Option[common::Location]
     later_use: std::Option[common::Location]
+    # A detached name explains the read but cannot identify its current sources.
+    detached:  bool
 }
 
 # A binding is the resolved lexical name. Field components are separate from
@@ -689,8 +726,12 @@ struct Origin derives std::Clone {
     kind:            OriginKind
     exclusive:       bool
     mutable_payload: bool
+    # A direct access and a whole-input loan can reach the same place.
+    # Only the former follows a getter or transfers the binding on a move.
+    projection:      LoanProjection
 }
 
+# A projected loan keeps the same source locations for diagnostics.
 impl Origin: std::Hashable {
     pub fn eq self:$Origin other:$Origin -> bool {
         other.place self.place.eq other.kind self.kind == && other.exclusive self.exclusive == &&
@@ -704,6 +745,10 @@ impl Origin: std::Hashable {
 }
 
 impl Origin {
+    fn new place:Place kind:OriginKind exclusive:bool mutable_payload:bool -> Origin {
+        LoanProjection::Whole mutable_payload exclusive kind place Origin
+    }
+
     # Projection can change the capability of a loan. Its source is still
     # the same place and, for local reborrows, the same assignment.
     fn has_source_in self:$Origin origins:$std::List[Origin] -> bool {
@@ -713,6 +758,21 @@ impl Origin {
             fi
         done
         false
+    }
+
+    # Loan membership is checked separately. For a common source, compare
+    # every projection, including the whole loan of a mixed call result.
+    fn has_compatible_projection self:$Origin origins:$std::List[Origin] -> bool {
+        false = found
+        for origin in origins.iter do
+            if self.kind origin.kind == self.place origin.place.eq && then
+                if self.projection origin.projection == then
+                    true return
+                fi
+                true = found
+            fi
+        done
+        found !
     }
 
     fn is_current_reborrow self:$Origin bindings:$std::Map[std::String BindingLoans] -> bool {
@@ -734,7 +794,6 @@ impl Origin {
     fn project_receiver_borrow
         self:$Origin
         projected_place:$std::Option[Place]
-        receiver_aliases:$std::List[Place]
         field:$str
     -> std::Option[Place] {
         if self.kind OriginKind::LocalReborrow(_) is then
@@ -746,14 +805,14 @@ impl Origin {
         elif self.kind OriginKind::Place is ! then
             std::Option[Place]::None return
         fi
-        if receiver_aliases self.place.is_in then
+        if self.projection LoanProjection::Direct is self.projection LoanProjection::PatternField is || then
             field self.place.project std::Option::Some return
         fi
         std::Option[Place]::None
     }
 
     fn with_capability self:$Origin exclusive:bool -> Origin {
-        self.mutable_payload exclusive self.kind copy self.place.clone Origin
+        self.mutable_payload exclusive self.kind copy self.place.clone Origin::new
     }
 }
 
@@ -768,7 +827,8 @@ fn contains_origin origins:$std::List[Origin] origin:$Origin -> bool {
 
 fn origin_covers covering:$Origin covered:$Origin -> bool {
     if
-        covering.kind covered.kind != covering.exclusive ! covered.exclusive && ||
+        covering.projection covered.projection != covering.kind covered.kind != ||
+        covering.exclusive ! covered.exclusive && ||
         covering.mutable_payload ! covered.mutable_payload && ||
     then
         false return
@@ -832,7 +892,7 @@ pub fn add_origin
     place:$Place
     exclusive:bool
 -> std::Option[std::List[Origin]] {
-    true exclusive OriginKind::Place place.clone Origin = origin
+    true exclusive OriginKind::Place place.clone Origin::new = origin
     origin origins append_origin
 }
 
@@ -1609,12 +1669,10 @@ fn have_same_pattern_bindings
     true
 }
 
-struct ReceiverAliases {
+struct GetterReceiver {
     # A getter can lose the local alias while retaining its storage paths.
     projected_storage: BorrowStorage
-    places:            std::List[Place]
-    opaque_aliases:    std::List[Origin]
-    storage:           std::List[Place]
+    projections:       std::List[Place]
 }
 
 # A copied field keeps only its payload loans. A borrowed field also keeps
@@ -1622,8 +1680,7 @@ struct ReceiverAliases {
 fn project_getter_origins
     sources:$ReturnOriginSources
     projected_place:$std::Option[Place]
-    receiver_aliases:$ReceiverAliases
-    projected_aliases:mut$std::List[Place]
+    receiver:$GetterReceiver
     field:$str
     duplicable:bool
     mutable_payload:bool
@@ -1633,24 +1690,6 @@ fn project_getter_origins
         origins return
     fi
     for origin in current_origins.iter do
-        if
-            field receiver_aliases.places projected_place origin.project_receiver_borrow
-            std::Option::Some(projected) is
-        then
-            if duplicable then
-                continue
-            fi
-            projected.clone projected_aliases.push
-            false false origin.kind copy projected Origin origins append_origin = origins
-            # A call borrowing this same input also keeps it whole (ADR-0108).
-            if receiver_aliases.opaque_aliases origin.has_source_in ! then
-                continue
-            fi
-        elif projected_place std::Option::Some(place) is then
-            if origin.kind OriginKind::Place is place origin.place.contains && then
-                continue
-            fi
-        fi
         # The getter takes a shared receiver. A field view still holds each
         # exclusive parent loan until its consumer requests shared access.
         if
@@ -1661,6 +1700,29 @@ fn project_getter_origins
         else
             false
         fi = exclusive
+        if duplicable receiver.projections origin.place.is_in && then
+            if origin.kind OriginKind::Place is origin.kind OriginKind::LocalReborrow(_) is || then
+                continue
+            fi
+        fi
+        if
+            field projected_place origin.project_receiver_borrow
+            std::Option::Some(projected) is
+        then
+            if duplicable then
+                continue
+            fi
+            if origin.projection LoanProjection::PatternField is then
+                LoanProjection::PatternField false exclusive
+            else
+                LoanProjection::Direct false false
+            fi origin.kind copy projected Origin origins append_origin = origins
+            continue
+        elif projected_place std::Option::Some(place) is then
+            if origin.kind OriginKind::Place is place origin.place.contains && then
+                continue
+            fi
+        fi
         exclusive origin.with_capability = adjusted
         # Keeping an input loaned does not make it a destination for writes
         # through a field with no mutable payload.
@@ -1698,13 +1760,30 @@ fn add_binding_source_origins
     origins
 }
 
+fn mark_loan_projection
+    origins:mut$std::Option[std::List[Origin]]
+    access:$std::Option[Place]
+    projection:LoanProjection
+{
+    if access std::Option::Some(place) is origins std::Option::Some(loans) is && then
+        for loan in loans.iter_mut do
+            if
+                loan.kind OriginKind::Place is loan.kind OriginKind::LocalReborrow(_) is ||
+                place loan.place.eq &&
+            then
+                projection = loan.projection
+            fi
+        done
+    fi
+}
+
 # Track the local access separately from the owners that outlive the binding.
 fn add_local_reborrow
     origins:std::Option[std::List[Origin]]
     name:$str
     binding_id:i64
 -> std::Option[std::List[Origin]] {
-    false true binding_id OriginKind::LocalReborrow name Place::new Origin = alias
+    false true binding_id OriginKind::LocalReborrow name Place::new Origin::new = alias
     alias origins append_origin
 }
 
@@ -1714,42 +1793,21 @@ struct PatternSubject {
     origins: $ValueOrigins
 }
 
-# The place a pattern binding refers to: a named struct field or the subject itself.
-fn get_pattern_binding_place
+# Only struct patterns establish a path. An enum retains its whole input.
+fn get_pattern_binding_path
     pattern_value:$common::PatternValue
-    subject_place:$Place
     binding_name:$str
--> Place {
+    path:mut$std::List[std::String]
+-> bool {
     if pattern_value common::PatternValue::Struct(struct_pattern) is then
         for pair in struct_pattern.bindings.iter do
             if binding_name pair.second pattern::binding_names common::string_list_contains then
-                binding_name pair.first.as_str subject_place.project pair.second get_pattern_binding_place return
+                pair.first.clone path.push
+                path binding_name pair.second get_pattern_binding_path return
             fi
         done
     fi
-    subject_place.clone
-}
-
-# Narrow only the subject's own loan. Stored loans still refer to the
-# owners borrowed by the payload.
-fn project_pattern_origins
-    origins:mut$std::Option[std::List[Origin]]
-    subject_place:$Place
-    binding_place:$Place
-{
-    if subject_place binding_place.eq then
-        return
-    fi
-    if origins std::Option::Some(sources) is then
-        for source in sources.iter_mut do
-            if
-                source.kind OriginKind::Place is source.kind OriginKind::LocalReborrow(_) is ||
-                subject_place source.place.eq &&
-            then
-                binding_place.clone = source.place
-            fi
-        done
-    fi
+    pattern_value common::PatternValue::Binding(_) is
 }
 
 pub fn contains_literal literals:$std::List[LiteralRef] candidate:$LiteralRef -> bool {
@@ -1795,6 +1853,7 @@ impl TypedValue {
         origins:ValueOrigins
         cleanup_mode:$ReturnCleanupMode
     {
+        origins.retain_whole_inputs
         cleanup_mode match
             ReturnCleanupMode::NoCleanup => {
                 origins.live.clone = self.origins.live
@@ -1826,51 +1885,30 @@ impl TypedValue {
         other.binding.is_none
     }
 
-    fn add_borrow_alias self:mut$TypedValue place:$Place {
-        if self.borrow_aliases place.is_in ! then
-            place.clone self.borrow_aliases.push
-        fi
-    }
-
     fn has_borrow_place self:$TypedValue place:$Place -> bool {
         if self.place std::Option::Some(direct) is then
-            if direct place.eq then
-                true return
-            fi
+            direct place.eq return
         fi
-        self.borrow_aliases place.is_in
-    }
-
-    # Before combining origins, distinguish a direct access to a binding from
-    # a call or another binding that carries a whole loan of the same input.
-    fn collect_opaque_aliases self:$TypedValue other:$TypedValue aliases:mut$std::List[Origin] {
-        if self.origins.live std::Option::Some(sources) is else
-            return
+        if self.origins.live std::Option::Some(loans) is then
+            for loan in loans.iter do
+                if loan.projection LoanProjection::Direct is loan.place place.eq && then
+                    true return
+                fi
+            done
         fi
-        for source in sources.iter do
-            if source.kind OriginKind::Place is source.kind OriginKind::LocalReborrow(_) is || else
-                continue
-            fi
-            source.place = place: $Place
-            if place.fields.is_empty ! then
-                continue
-            fi
-            if place self.has_borrow_place then
-                # A nested join already classified this direct alias.
-                self.opaque_aliases source.has_source_in
-            else
-                place other.has_borrow_place
-            fi = opaque
-            if opaque aliases source.has_source_in ! && then
-                source.clone aliases.push
-            fi
-        done
+        false
     }
 
     fn get_borrow_places self:$TypedValue -> std::List[Place] {
-        self.borrow_aliases.clone = places
+        std::List[Place]::new = places
         if self.place std::Option::Some(place) is then
             place.clone places.push
+        elif self.origins.live std::Option::Some(loans) is then
+            for loan in loans.iter do
+                if loan.projection LoanProjection::Direct is places loan.place.is_in ! && then
+                    loan.place.clone places.push
+                fi
+            done
         fi
         places
     }
@@ -1888,36 +1926,15 @@ impl TypedValue {
         for source in items.iter_mut do
             if exclusive ! self.capability ValueCapability::Exclusive is && then
                 false = source.exclusive
-            elif source.kind OriginKind::LocalReborrow(_) is then
+            elif source.kind OriginKind::Place is source.kind OriginKind::LocalReborrow(_) is || then
                 if source.place self.has_borrow_place then
                     exclusive = source.exclusive
                 fi
-            elif source.kind OriginKind::Place is self.borrow_aliases source.place.is_in && then
-                exclusive = source.exclusive
+            fi
+            if source.projection LoanProjection::Direct is then
+                LoanProjection::Whole = source.projection
             fi
         done
-    }
-
-    fn same_borrow_storage self:$TypedValue other:$TypedValue -> bool {
-        if
-            other.place self.place same_optional_place !
-            self.direct_read other.direct_read != ||
-            self.borrow_aliases.length other.borrow_aliases.length != ||
-            self.opaque_aliases.length other.opaque_aliases.length != ||
-        then
-            false return
-        fi
-        for place in self.borrow_aliases.iter do
-            if other.borrow_aliases place.is_in ! then
-                false return
-            fi
-        done
-        for source in self.opaque_aliases.iter do
-            if other.opaque_aliases source.has_source_in ! then
-                false return
-            fi
-        done
-        true
     }
 
     pub fn clear_owner_source self:mut$TypedValue {
@@ -1951,10 +1968,13 @@ impl TypedValue {
     # Keep an origin's span only when this value and `candidate` agree on it.
     fn merge_shared_loan_span self:mut$TypedValue candidate:$TypedValue origin:$Origin {
         if
-            origin self.loan_spans.get std::Option::Some(std::Option::Some(existing_span)) is
+            origin self.loan_spans.get_mut std::Option::Some(std::Option::Some(existing_span)) is
             origin candidate.loan_spans.get std::Option::Some(std::Option::Some(candidate_span)) is &&
         then
             if candidate_span existing_span loan_spans_equal then
+                if existing_span.detached.is_none then
+                    candidate_span.detached.clone = existing_span.detached
+                fi
                 return
             fi
         fi
@@ -2074,55 +2094,44 @@ impl TypedStack {
         done
     }
 
-    # Pending reads still hold the old loan after a binding is reassigned.
-    # They no longer access or move the new binding.
-    fn detach_reassigned_borrow self:mut$TypedStack name:$str {
+    # Pending reads retain the old loan after a binding is reassigned or
+    # leaves scope. They cannot access or move a later binding of that name.
+    fn detach_borrow self:mut$TypedStack name:$str {
         for value in self.values.iter_mut do
-            if value.capability ValueCapability::Exclusive is ! then
+            if value.capability ValueCapability::Owned is then
                 continue
             fi
             if value.place std::Option::Some(place) is then
                 if place.binding.as_str name == then
                     if place.fields.is_empty ! then
-                        true place value
+                        value.capability ValueCapability::Exclusive is place value
                             .origins
                             .live
                             .clone add_origin = value.origins.live
+                    fi
+                    if value.origins.live std::Option::Some(sources) is then
+                        for source in sources.iter do
+                            if source value.loan_spans.get_mut std::Option::Some(std::Option::Some(span)) is then
+                                name.to_str std::Option::Some = span.detached
+                            fi
+                        done
                     fi
                     false = value.direct_read
                     std::Option[Place]::None = value.place
                 fi
             fi
-            value.borrow_aliases.length = index
-            while 0 index != do
-                1 -= index
-                if
-                    index value
-                        .borrow_aliases
-                        .get
-                        .unwrap
-                        .binding
-                        .as_str name ==
-                then
-                    index value.borrow_aliases.remove drop
-                fi
-            done
-            value.opaque_aliases.length = index
-            while 0 index != do
-                1 -= index
-                index value
-                    .opaque_aliases
-                    .get
-                    .unwrap = source
-                if
-                    source
-                        .place
-                        .binding
-                        .as_str name ==
-                then
-                    index value.opaque_aliases.remove drop
-                fi
-            done
+            if value.origins.live std::Option::Some(loans) is then
+                for loan in loans.iter_mut do
+                    if
+                        loan
+                            .place
+                            .binding
+                            .as_str name ==
+                    then
+                        LoanProjection::Whole = loan.projection
+                    fi
+                done
+            fi
         done
     }
 
@@ -2161,44 +2170,17 @@ impl TypedStack {
                 .get
                 .unwrap = candidate_value
             candidate_value value.merge_loan_spans
-            if value.capability ValueCapability::Exclusive is then
-                std::List[Origin]::new = opaque_aliases
-                opaque_aliases candidate_value value.collect_opaque_aliases
-                opaque_aliases value candidate_value.collect_opaque_aliases
-                opaque_aliases = value.opaque_aliases
-            fi
             candidate_value.origins value.origins.merge
             value.direct_read candidate_value.direct_read && = value.direct_read
             if candidate_value value.same_owner_source ! then
                 value.clear_owner_source
             elif candidate_value.place value.place same_optional_place ! then
                 if value.capability ValueCapability::Exclusive is then
-                    # A direct field normally contributes its storage at the
-                    # destination. Keep it here before clearing the only place.
-                    if value.place std::Option::Some(place) is then
-                        if place.fields.is_empty ! then
-                            true place value
-                                .origins
-                                .live
-                                .clone add_origin = value.origins.live
-                        fi
-                        place.clone value.borrow_aliases.push
-                    fi
-                    if candidate_value.place std::Option::Some(incoming) is then
-                        if incoming.fields.is_empty ! then
-                            true incoming value
-                                .origins
-                                .live
-                                .clone add_origin = value.origins.live
-                        fi
-                        incoming value.add_borrow_alias
-                    fi
+                    value.place value.origins.retain_field
+                    candidate_value.place value.origins.retain_field
                 fi
                 std::Option[Place]::None = value.place
             fi
-            for alias in candidate_value.borrow_aliases.iter do
-                alias value.add_borrow_alias
-            done
             # Branches bind receivers separately. A joined view keeps a shared path only.
             if candidate_value.address_place value.address_place same_optional_place ! then
                 std::Option[Place]::None = value.address_place
@@ -2256,11 +2238,11 @@ impl TypedStack {
 
 # Branch contexts — one specialized struct per branch kind (if / while / match).
 struct BindingLoans derives std::Clone {
-    capability:     ValueCapability
-    origins:        ValueOrigins
-    location:       std::Option[common::Location]
+    capability:      ValueCapability
+    origins:         ValueOrigins
+    location:        std::Option[common::Location]
     # A pattern can introduce a new name for a place already on loan.
-    pattern_source: std::Option[Place]
+    pattern_sources: std::List[Place]
 }
 
 impl BindingLoans {
@@ -2291,7 +2273,8 @@ impl BindingLoans {
         if self.location std::Option::Some(location) is then
             if self.origins.live std::Option::Some(origins) is then
                 for origin in origins.iter do
-                    later_use.clone location.clone LoanSpan std::Option::Some origin.clone spans.set
+                    std::Option[std::String]::None later_use.clone location.clone LoanSpan
+                    std::Option::Some origin.clone spans.set
                 done
             fi
         fi
@@ -2299,9 +2282,11 @@ impl BindingLoans {
     }
 
     fn merge self:mut$BindingLoans other:$BindingLoans {
-        if self.pattern_source.is_none then
-            other.pattern_source.clone = self.pattern_source
-        fi
+        for source in other.pattern_sources.iter do
+            if self.pattern_sources source.is_in ! then
+                source.clone self.pattern_sources.push
+            fi
+        done
         if
             self
                 .origins
@@ -2338,14 +2323,17 @@ fn origins_equal
 -> bool {
     if left std::Option::Some(left_items) is then
         if right std::Option::Some(right_items) is then
-            if left_items.length right_items.length != then
-                false return
-            fi
-            true = equal
             for origin in left_items.iter do
-                origin right_items contains_origin equal && = equal
+                if origin right_items contains_origin ! then
+                    false return
+                fi
             done
-            equal return
+            for origin in right_items.iter do
+                if origin left_items contains_origin ! then
+                    false return
+                fi
+            done
+            true return
         fi
         false return
     fi
@@ -2470,15 +2458,10 @@ impl AggregateInput {
         if self.typ.is_borrow ! then
             false return
         fi
-        if self.value.place std::Option::Some(direct) is then
-            if direct place.overlaps then
-                true return
-            fi
-        fi
         for
             alias in self
                 .value
-                .borrow_aliases
+                .get_borrow_places
                 .iter
         do
             if alias place.overlaps then
@@ -2816,7 +2799,7 @@ impl OwnershipChecker {
                 fi
             fi
         fi
-        later_use origin binding LoanConflict
+        false later_use origin binding LoanConflict
     }
 
     fn make_stacked_loan_conflict
@@ -2827,6 +2810,7 @@ impl OwnershipChecker {
         value self.loan_binding_for_value = binding
         std::Option[common::Location]::None = origin
         std::Option[common::Location]::None = later_use
+        false = detached
         false = has_tracked_origin
         if matched_origin std::Option::Some(matched) is then
             if
@@ -2837,13 +2821,17 @@ impl OwnershipChecker {
                 if tracked_span std::Option::Some(span) is then
                     span.origin.clone std::Option::Some = origin
                     span.later_use.clone std::Option::Some = later_use
+                    if span.detached.is_some then
+                        true = detached
+                        span.detached.clone = binding
+                    fi
                 fi
             fi
         fi
         if has_tracked_origin ! then
             value.origin.clone std::Option::Some = origin
         fi
-        later_use origin binding LoanConflict
+        detached later_use origin binding LoanConflict
     }
 
     fn loan_binding_for_value self:$OwnershipChecker value:$TypedValue -> std::Option[std::String] {
@@ -2872,7 +2860,7 @@ impl OwnershipChecker {
                 std::Option[LoanConflict]::None return
             fi
         fi
-        if value.direct_read value.borrow_aliases place.is_in && then
+        if value.direct_read place value.has_borrow_place && then
             std::Option[LoanConflict]::None return
         fi
         if value.place std::Option::Some(value_place) is then
@@ -2913,24 +2901,23 @@ impl OwnershipChecker {
         if place.binding self.binding_loans.get std::Option::Some(binding) is else
             false return
         fi
-        if binding.pattern_source std::Option::Some(source) is else
-            false return
-        fi
-        # The subject itself is lending the place to this binding.
-        if holder std::Option::Some(name) is then
-            if name source.binding == then
-                false return
+        for source in binding.pattern_sources.iter do
+            # The subject itself is lending the place to this binding.
+            if holder std::Option::Some(name) is then
+                if name source.binding == then
+                    continue
+                fi
             fi
-        fi
-        # Each successive pattern binds a fresh name.
-        source.clone = projected
-        for field in place.fields.iter do
-            field.clone projected.fields.push
+            # Each successive pattern binds a fresh name.
+            source.clone = projected
+            for field in place.fields.iter do
+                field.clone projected.fields.push
+            done
+            if loan projected.overlaps holder loan projected self.overlaps_pattern_source || then
+                true return
+            fi
         done
-        if loan projected.overlaps then
-            true return
-        fi
-        holder loan projected self.overlaps_pattern_source
+        false
     }
 
     fn find_conflicting_origin
@@ -3096,7 +3083,7 @@ impl OwnershipChecker {
         scope:$block_scope::BlockScope
     -> std::String {
         "loan starts here".to_str = explanation
-        if conflict.binding std::Option::Some(name) is then
+        if conflict.detached ! conflict.binding std::Option::Some(name) is && then
             if name.as_str self.binding_loans.get_str std::Option::Some(loans) is then
                 scope loans.format_sources = sources
                 if sources.is_empty ! then
@@ -3127,7 +3114,7 @@ impl OwnershipChecker {
                 current_location.clone std::Option::Some = location
             fi
             storage.clone = origins.storage
-            std::Option[Place]::None location origins capability copy BindingLoans
+            std::List[Place]::new location origins capability copy BindingLoans
             name.to_str self.binding_loans.set
         elif name self.binding_loans.has_str then
             name self.binding_loans.delete_str
@@ -3186,7 +3173,7 @@ impl OwnershipChecker {
                 if pair.second.location std::Option::Some(location) is then
                     location.clone = loan_origin
                 fi
-                std::Option[common::Location]::None
+                false std::Option[common::Location]::None
                 loan_origin std::Option::Some
                 pair.first.clone std::Option::Some LoanConflict
                 std::Option::Some return
@@ -3279,14 +3266,18 @@ impl OwnershipChecker {
     # Resolve each direct place before a join can clear it. A loop header
     # and its back-edges must use the same representation for unchanged slots.
     fn resolve_branch_storage self:$OwnershipChecker value:mut$TypedValue {
+        if value.capability ValueCapability::Exclusive is value.place.is_some && else
+            return
+        fi
         if
-            value.capability ValueCapability::Exclusive is value.place.is_some && value
+            value
                 .origins
                 .storage
-                .has_targets ! &&
+                .has_targets !
         then
             value.place self.canonical_storage BorrowStorage::from_place = value.origins.storage
         fi
+        LoanProjection::Direct value.place value.origins.live mark_loan_projection
     }
 
     # Construction and assignment must record the same storage and cleanup
@@ -3330,50 +3321,8 @@ impl OwnershipChecker {
             .cleanup
             .clone live ValueOrigins::from_sources = sources
         store typ value sources self.record_field_sources
+        sources.retain_whole_inputs
         sources
-    }
-
-    # Project only the receiver and its local reborrows. Payload loans have
-    # their own owners. Compare canonical paths but keep each local name.
-    fn project_storage_loans
-        self:$OwnershipChecker
-        storage:$BorrowStorage
-        origins:mut$std::Option[std::List[Origin]]
-        depth:u64
-    {
-        if storage.projection LoanProjection::PatternField is ! then
-            return
-        fi
-        if origins std::Option::Some(sources) is else
-            return
-        fi
-        for source in sources.iter_mut do
-            if source.kind OriginKind::Place is then
-                source.place.clone
-            elif source.kind OriginKind::LocalReborrow(_) is then
-                if self.binding_loans source.is_current_reborrow ! then
-                    continue
-                fi
-                source.place.clone std::Option::Some self.canonical_storage.unwrap
-            else
-                continue
-            fi = receiver
-            for target in storage.places.iter do
-                if receiver.fields.length depth + target.fields.length == target receiver.contains && then
-                    for index in target.fields.length receiver.fields.length std::Range::new do
-                        index target
-                            .fields
-                            .get
-                            .unwrap
-                            .clone source
-                            .place
-                            .fields
-                            .push
-                    done
-                    break
-                fi
-            done
-        done
     }
 
     fn canonical_storage self:$OwnershipChecker storage:$std::Option[Place] -> std::Option[Place] {
@@ -3447,7 +3396,7 @@ impl OwnershipChecker {
         done
         storage.inputs.clone = destinations
         for place in storage.places.iter do
-            true true OriginKind::InputField place.clone Origin destinations append_origin = destinations
+            true true OriginKind::InputField place.clone Origin::new destinations append_origin = destinations
         done
         # Opaque results keep their complete inputs. Check the projected
         # access through the alias without narrowing those loans (ADR-0108).
@@ -3497,7 +3446,7 @@ impl OwnershipChecker {
         value:$TypedValue
         expected:$common::Type
     -> std::Option[std::List[Origin]] {
-        if expected.is_shared_borrow expected.is_exclusive_borrow value.borrow_aliases.is_empty ! && || then
+        if expected.is_borrow then
             # Adjust only this input's reborrow, leaving earlier fields intact.
             value
                 .origins
@@ -4862,7 +4811,7 @@ impl TypeChecker {
         false std::Map[Origin std::Option[LoanSpan]]::new
         position self.unnamed_callable_origins
         std::Option[i64]::None std::Option[std::String]::None
-        typ.capability false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+        typ.capability false std::Option[Place]::None std::Option[Place]::None
         std::List[LiteralRef]::new common::empty_location typ position std::Option::Some TypedValue
     }
 
@@ -4879,12 +4828,12 @@ impl TypeChecker {
         position ParameterIndex = index
         std::Option[std::List[Origin]]::None = live
         if parameter.typ.is_borrow then
-            false parameter.typ.is_exclusive_borrow index copy OriginKind::CallableStorage parameter.name.as_str Place::new Origin
+            false parameter.typ.is_exclusive_borrow index copy OriginKind::CallableStorage parameter.name.as_str Place::new Origin::new
             live append_origin = live
         fi
-        true false index copy OriginKind::CallableInput parameter.name.as_str Place::new Origin
+        true false index copy OriginKind::CallableInput parameter.name.as_str Place::new Origin::new
         live append_origin = origins.live
-        true false index copy OriginKind::CallableCleanup parameter.name.as_str Place::new Origin
+        true false index copy OriginKind::CallableCleanup parameter.name.as_str Place::new Origin::new
         std::Option[std::List[Origin]]::None append_origin = origins.cleanup
         origins
     }
@@ -4982,6 +4931,8 @@ impl TypeChecker {
     pub fn remove_flow_names self:mut$TypeChecker names:$std::List[std::String] {
         names self.ownership.remove_flow_names
         for name in names.iter do
+            # The false condition saved its result before loop cleanup.
+            name.as_str self.stack.detach_borrow
             if name.as_str self.callable_bindings.has_str then
                 name.as_str self.callable_bindings.delete_str
             fi
@@ -5057,15 +5008,7 @@ impl TypeChecker {
                     .origins
                     .cleanup
                     .clone = expected_cleanup
-                if
-                    pair
-                        .second
-                        .origins
-                        .storage binding
-                        .origins
-                        .storage
-                        .same_targets !
-                then
+                if pair.second.origins binding.origins.same_targets ! then
                     op.location f"Loop back-edge changes borrowed storage for `{pair.first}`"
                     common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
                 elif pair.second.origins binding.origins.same_field_sources ! then
@@ -5484,6 +5427,20 @@ impl TypeChecker {
     {
         names self.ownership.owner_cleanups_for_names = cleanups
         names cleanups op self.validate_owner_cleanups
+        if
+            self
+                .stack
+                .values
+                .is_empty !
+        then
+            for name in names.iter do
+                if name.as_str self.scope.find_scope_binding std::Option::Some(binding) is then
+                    if binding.typ.is_borrow then
+                        name.as_str self.stack.detach_borrow
+                    fi
+                fi
+            done
+        fi
         cleanups.reverse
         while cleanups.is_empty ! do
             cleanups.pop.unwrap op
@@ -5520,7 +5477,7 @@ impl TypeChecker {
         false std::Map[Origin std::Option[LoanSpan]]::new
         ValueOrigins::new
         std::Option[i64]::None std::Option[std::String]::None
-        type_value.capability false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+        type_value.capability false std::Option[Place]::None std::Option[Place]::None
         std::List[LiteralRef]::new self.current_location.clone type_value.clone std::Option[u64]::None TypedValue
         self
             .stack
@@ -5589,7 +5546,7 @@ impl TypeChecker {
         fi
         std::List[std::String]::new
         std::Set[CallableTarget]::new
-        false loan_spans origins source binding capability type_value.is_exclusive_borrow std::List[Origin]::new std::List[Place]::new std::Option[Place]::None place
+        false loan_spans origins source binding capability type_value.is_exclusive_borrow std::Option[Place]::None place
         std::List[LiteralRef]::new self.current_location.clone stack_type
         std::Option[u64]::None TypedValue
         self
@@ -5612,7 +5569,7 @@ impl TypeChecker {
         true std::Map[Origin std::Option[LoanSpan]]::new
         ValueOrigins::new
         std::Option[i64]::None std::Option[std::String]::None
-        ValueCapability::Owned false std::List[Origin]::new std::List[Place]::new
+        ValueCapability::Owned false
         std::Option[Place]::None std::Option[Place]::None literals
         self.current_location.clone type_value.clone std::Option[u64]::None TypedValue
         self
@@ -5925,7 +5882,7 @@ impl TypeChecker {
             false std::Map[Origin std::Option[LoanSpan]]::new
             ValueOrigins::new
             std::Option[i64]::None std::Option[std::String]::None
-            ValueCapability::Owned false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+            ValueCapability::Owned false std::Option[Place]::None std::Option[Place]::None
             std::List[LiteralRef]::new common::empty_location common::Type::Missing std::Option[u64]::None TypedValue return
         fi
         self
@@ -5983,7 +5940,7 @@ impl TypeChecker {
                 false std::Map[Origin std::Option[LoanSpan]]::new
                 ValueOrigins::new
                 std::Option[i64]::None std::Option[std::String]::None
-                ValueCapability::Owned false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+                ValueCapability::Owned false std::Option[Place]::None std::Option[Place]::None
                 std::List[LiteralRef]::new common::empty_location inferred std::Option[u64]::None TypedValue return
             fi
         fi
@@ -6315,7 +6272,7 @@ impl TypeChecker {
                 false std::Map[Origin std::Option[LoanSpan]]::new
                 ValueOrigins::new
                 std::Option[i64]::None std::Option[std::String]::None
-                resolved.capability false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+                resolved.capability false std::Option[Place]::None std::Option[Place]::None
                 literals.clone self.current_location.clone resolved std::Option[u64]::None TypedValue
                 self
                     .stack
@@ -6628,6 +6585,7 @@ impl TypeChecker {
             .get_mut
             .unwrap = value
         origins.clone = value.origins.live
+        value.origins.retain_whole_inputs
         if self.store typ does_cleanup_observe_borrow then
             origins = value.origins.cleanup
         fi
@@ -6643,6 +6601,7 @@ impl TypeChecker {
             .values
             .get_mut
             .unwrap = value
+        origins.retain_whole_inputs
         origins = value.origins
     }
 
@@ -7037,6 +6996,7 @@ impl TypeChecker {
         bindings:mut$std::Map[std::String common::Type]
         reported:$std::Set[ParameterIndex]
         operation:$StackOperation
+        field:$std::Option[std::String]
     {
         self
             .stack
@@ -7062,6 +7022,11 @@ impl TypeChecker {
                     .get
                     .unwrap = argument
                 argument.get_borrow_places = argument_places
+                if argument.place.is_none field std::Option::Some(name) is && then
+                    for place in argument_places.iter_mut do
+                        name.clone place.fields.push
+                    done
+                fi
                 parameter_type.is_exclusive_borrow borrow_access = access
                 if index 0 == parameter_type.is_exclusive_borrow && then
                     argument_places argument.type_value operation self.project_setter_target = access
@@ -7354,7 +7319,7 @@ impl TypeChecker {
         field:$std::Option[std::String]
         result_use:CallResultUse
         projected_place:$std::Option[Place]
-        receiver_aliases:ReceiverAliases
+        receiver:GetterReceiver
         receiver_capability:$ValueCapability
         sources:$ReturnOriginSources
         function_opt:mut$std::Option[common::Function]
@@ -7394,7 +7359,7 @@ impl TypeChecker {
         if duplicable value_type.is_shared_borrow && then
             if projected_place.is_some then
                 projected_place self.ownership.canonical_storage
-            elif receiver_aliases.projected_storage.single std::Option::Some(place) is then
+            elif receiver.projected_storage.single std::Option::Some(place) is then
                 place.clone std::Option::Some
             else
                 std::Option[Place]::None
@@ -7417,13 +7382,7 @@ impl TypeChecker {
         if duplicable then
             # A copied payload leaves its access loan behind. Borrowed fields
             # still keep the complete input of an opaque call (ADR-0108).
-            while receiver_aliases.storage.is_empty ! do
-                receiver_aliases
-                    .storage
-                    .pop
-                    .unwrap receiver_aliases.places.push
-            done
-            receiver_aliases.places self.include_projection_storage
+            receiver.projections self.include_projection_storage
         fi
         value_index self
             .stack
@@ -7431,7 +7390,7 @@ impl TypeChecker {
             .get_mut
             .unwrap = value
 
-        mutable_payload duplicable field_name.as_str value.borrow_aliases receiver_aliases
+        mutable_payload duplicable field_name.as_str receiver
         projected_place sources project_getter_origins = origins
         if duplicable then
             if origins.is_some then
@@ -7444,7 +7403,6 @@ impl TypeChecker {
         if value_type.is_exclusive_borrow then
             true projected_place origins self.ownership.add_storage_origins = origins
         fi
-        1 origins receiver_aliases.projected_storage self.ownership.project_storage_loans
         origins = value.origins.live
         if projected_place std::Option::Some(place) is then
             place.clone std::Option::Some = value.place
@@ -7458,8 +7416,8 @@ impl TypeChecker {
             # An opaque path still needs its binding's exclusive destinations.
             # The getter has already weakened the loans it passes to readers.
             if
-                receiver_aliases.projected_storage.opaque projected_place.is_some &&
-                receiver_aliases
+                receiver.projected_storage.opaque projected_place.is_some &&
+                receiver
                     .projected_storage
                     .inputs
                     .is_none &&
@@ -7468,13 +7426,13 @@ impl TypeChecker {
                     .ownership
                     .canonical_storage
                     .unwrap
-                receiver_aliases
+                receiver
                     .projected_storage
                     .places
                     .push
-                false = receiver_aliases.projected_storage.opaque
+                false = receiver.projected_storage.opaque
             fi
-            receiver_aliases.projected_storage.clone = value.origins.storage
+            receiver.projected_storage.clone = value.origins.storage
         fi
         if receiver_capability ValueCapability::Shared is then
             ValueCapability::Shared
@@ -8326,7 +8284,7 @@ impl TypeChecker {
         if value needs_storage_origin value.capability ValueCapability::Exclusive is || then
             value self.ownership.exclusive_storage = storage
             for place in storage.places.iter do
-                true true OriginKind::Place place.clone Origin = destination
+                true true OriginKind::Place place.clone Origin::new = destination
                 function_opt origins destination self.retain_stored_origins
             done
         fi
@@ -8395,7 +8353,7 @@ impl TypeChecker {
         storage value.origins.live callable_capture_origins ValueOrigins::from_sources = captured
         if value.place std::Option::Some(place) is then
             if place.fields.is_empty function_opt place.binding.as_str is_function_parameter && then
-                true false OriginKind::CallableCaptures place.clone Origin = destination
+                true false OriginKind::CallableCaptures place.clone Origin::new = destination
                 function_opt captured destination self.retain_stored_origins
                 return
             fi
@@ -8574,7 +8532,7 @@ impl TypeChecker {
                     name self.scope.lookup std::Option::Some(typ) is &&
                 then
                     if typ.is_exclusive_borrow then
-                        true true OriginKind::InputField path.pop.unwrap Origin = destination
+                        true true OriginKind::InputField path.pop.unwrap Origin::new = destination
                         function_opt origins destination self.retain_stored_origins
                         if path.is_empty ! then
                             FieldWrite::Conditional origins.clone path self.update_stored_field
@@ -8622,7 +8580,7 @@ impl TypeChecker {
                 true true OriginKind::Place index path
                     .get
                     .unwrap
-                    .clone Origin = destination
+                    .clone Origin::new = destination
                 function_opt origins destination self.retain_stored_origins
             done
             false = resolved
@@ -8732,7 +8690,7 @@ impl TypeChecker {
         std::Option[std::String]::None = setter
         CallResultUse::Value = getter_use
         std::Option[Place]::None = projected_place
-        std::List[Place]::new std::List[Origin]::new std::List[Place]::new BorrowStorage::new ReceiverAliases = receiver_aliases
+        std::List[Place]::new BorrowStorage::new GetterReceiver = receiver
         ValueCapability::Shared = receiver_capability
         if
             operation StackOperation::Call(name _ _) is
@@ -8762,14 +8720,12 @@ impl TypeChecker {
             fi
             if field.clone std::Option::Some(field_name) is then
                 receiver_value.capability = receiver_capability
-                receiver_value.opaque_aliases.clone = receiver_aliases.opaque_aliases
-                receiver_value.borrow_aliases.clone = receiver_aliases.places
-                receiver_aliases.storage receiver_value self.include_receiver_projections
+                receiver.projections receiver_value self.include_receiver_projections
                 receiver_value
                     .origins
                     .storage
-                    .clone = receiver_aliases.projected_storage
-                field_name.as_str receiver_aliases.projected_storage.project
+                    .clone = receiver.projected_storage
+                field_name.as_str receiver.projected_storage.project
                 if receiver_value.place std::Option::Some(place) is then
                     field_name.as_str place.project = projected
                     projected.clone std::Option::Some = projected_place
@@ -8779,15 +8735,6 @@ impl TypeChecker {
                         .get_mut
                         .unwrap = stored_receiver
                     projected std::Option::Some = stored_receiver.place
-                elif receiver_aliases.places.is_empty ! then
-                    receiver_index self
-                        .stack
-                        .values
-                        .get_mut
-                        .unwrap = stored_receiver
-                    for alias in stored_receiver.borrow_aliases.iter_mut do
-                        field_name.clone alias.fields.push
-                    done
                 fi
             fi
         fi
@@ -8858,7 +8805,7 @@ impl TypeChecker {
             # An intermediate getter only projects storage.
             # Its consumer checks the full path, including any overlapping parent.
             if getter_use CallResultUse::Value is then
-                operation reported bindings effect self.check_live_borrow_conflicts
+                field operation reported bindings effect self.check_live_borrow_conflicts
             fi
         elif returns_borrow then
             CallOriginMode::Shared bindings effect self.collect_call_origins = shared_origins
@@ -8934,7 +8881,7 @@ impl TypeChecker {
                     return_type self.stack_push_type
                 fi
             done
-            function_opt return_origin_sources receiver_capability receiver_aliases projected_place
+            function_opt return_origin_sources receiver_capability receiver projected_place
             getter_use field self.finish_struct_getter
             return
         fi
@@ -9016,7 +8963,7 @@ impl TypeChecker {
                 cleanup_mode origins value.apply_return_origins
             fi
         done
-        function_opt return_origin_sources receiver_capability receiver_aliases projected_place
+        function_opt return_origin_sources receiver_capability receiver projected_place
         getter_use field self.finish_struct_getter
     }
 }
@@ -9745,7 +9692,7 @@ impl TypeChecker {
             done
         fi
         for destination in destinations.iter do
-            true true OriginKind::Place destination.clone Origin = storage
+            true true OriginKind::Place destination.clone Origin::new = storage
             function_opt value.origins storage self.retain_stored_origins
         done
     }
@@ -10168,11 +10115,11 @@ impl TypeChecker {
             std::Option[std::List[Origin]]::None return
         fi
         if typ TypeChecker::does_type_need_symbolic_origin then
-            true false OriginKind::InputCleanup name Place::new Origin = dependency
+            true false OriginKind::InputCleanup name Place::new Origin::new = dependency
             dependency std::Option[std::List[Origin]]::None append_origin return
         fi
         if self.store typ does_cleanup_observe_borrow then
-            true false OriginKind::InputCleanup name Place::new Origin = dependency
+            true false OriginKind::InputCleanup name Place::new Origin::new = dependency
             dependency std::Option[std::List[Origin]]::None append_origin return
         fi
         std::Option[std::List[Origin]]::None
@@ -10260,6 +10207,9 @@ impl TypeChecker {
                     value.capability ValueCapability::Exclusive is
                 fi = exclusive
                 exclusive value.place origins self.ownership.add_storage_origins = origins
+                if typ.is_exclusive_borrow value.capability ValueCapability::Owned is && then
+                    LoanProjection::Parent value.place origins mark_loan_projection
+                fi
             fi
         fi
         if origins.is_some then
@@ -10274,10 +10224,10 @@ impl TypeChecker {
         if typ.is_borrow then
             self.store name typ make_borrowed_input_origins = origins
         elif typ TypeChecker::does_type_need_symbolic_origin then
-            true false OriginKind::InputOrigins name Place::new Origin = dependency
+            true false OriginKind::InputOrigins name Place::new Origin::new = dependency
             dependency origins append_origin = origins
         elif self.store typ get_borrow_shape 0 != then
-            true false OriginKind::InputOrigins name Place::new Origin = dependency
+            true false OriginKind::InputOrigins name Place::new Origin::new = dependency
             dependency origins append_origin = origins
         fi
         origins
@@ -10550,6 +10500,7 @@ impl TypeChecker {
             .length places expected self.report_argument_loan_conflict
         source expected self.expect_value_type
         if expected.is_shared_borrow then
+            target self.stack.detach_borrow
             return
         fi
         # A for loop stores a borrowed iterator in a temporary for repeated next calls.
@@ -10574,7 +10525,7 @@ impl TypeChecker {
                 conflict f"Cannot borrow `{target}` exclusively while it is borrowed" self.report_loan_conflict
                 return
             fi
-            target self.stack.detach_reassigned_borrow
+            target self.stack.detach_borrow
         fi
     }
 
@@ -10612,11 +10563,7 @@ impl TypeChecker {
                 .values
                 .iter
         do
-            if pending.place std::Option::Some(read) is then
-                if place read.eq ! then
-                    continue
-                fi
-            elif pending.borrow_aliases place.is_in ! then
+            if place pending.has_borrow_place ! then
                 continue
             fi
             std::Option[Origin]::None pending self.ownership.make_stacked_loan_conflict std::Option::Some return
@@ -10802,11 +10749,6 @@ impl TypeChecker {
                 else
                     source.place self.ownership.canonical_storage BorrowStorage::from_place
                 fi = assigned_storage
-                if
-                    effective_type.is_exclusive_borrow source.capability ValueCapability::Owned is && source.place.is_some &&
-                then
-                    LoanProjection::Direct = assigned_storage.projection
-                fi
             fi
 
             std::Option[u64]::None = local_index
@@ -11571,8 +11513,12 @@ impl TypeChecker {
             then
                 op.location "Loop back-edge changes stack capability or origins"
                 common::ErrorKind::InvalidVariable self.diagnostics.record_error
-            fi
-            if before.capability ValueCapability::Owned is ! before after.same_borrow_storage ! && then
+            elif
+                before.capability ValueCapability::Owned is !
+                before.place after.place same_optional_place !
+                before.direct_read after.direct_read != ||
+                before.origins after.origins.same_targets ! || &&
+            then
                 op.location "Loop back-edge changes borrowed stack storage"
                 common::ErrorKind::InvalidVariable self.diagnostics.record_error
             fi
@@ -12778,8 +12724,8 @@ impl TypeChecker {
                     OriginKind::InputPayload = kind
                 fi
                 if payload.has_unresolved_type_var self.store payload get_borrow_shape 0 != || then
-                    true false kind parameter.name.as_str Place::new Origin origins append_origin = origins
-                    true false OriginKind::InputCleanup parameter.name.as_str Place::new Origin
+                    true false kind parameter.name.as_str Place::new Origin::new origins append_origin = origins
+                    true false OriginKind::InputCleanup parameter.name.as_str Place::new Origin::new
                     cleanup_origins append_origin = cleanup_origins
                 fi
             done
@@ -13181,11 +13127,11 @@ impl TypeChecker {
                 continue
             fi
             self.store capture.typ.has_exclusive_borrow = exclusive
-            true exclusive OriginKind::InputOrigins capture.name.as_str Place::new Origin
+            true exclusive OriginKind::InputOrigins capture.name.as_str Place::new Origin::new
             std::Option[std::List[Origin]]::None append_origin = origins
             std::Option[std::List[Origin]]::None = cleanup_origins
             if self.store capture.typ does_cleanup_observe_borrow then
-                true exclusive OriginKind::InputCleanup capture.name.as_str Place::new Origin
+                true exclusive OriginKind::InputCleanup capture.name.as_str Place::new Origin::new
                 cleanup_origins append_origin = cleanup_origins
             fi
             BorrowStorage::new ValueCapability::Owned cleanup_origins origins ValueOrigins::from_sources capture.name.as_str self.current_location self.ownership.record_binding_origins
@@ -14233,6 +14179,67 @@ impl TypeChecker {
         done
     }
 
+    # A joined subject has one direct loan per possible source. Narrow each
+    # independently, leaving whole inputs and payload loans intact.
+    fn project_pattern_loans
+        self:$TypeChecker
+        origins:mut$std::Option[std::List[Origin]]
+        subject_place:$std::Option[Place]
+        path:$std::List[std::String]
+        project_fields:bool
+        check_conflicts:bool
+        names:$std::List[std::String]
+    -> std::List[Place] {
+        std::List[Place]::new = pattern_sources
+        if origins std::Option::Some(loans) is then
+            for loan in loans.iter_mut do
+                if loan.kind OriginKind::Place is loan.kind OriginKind::LocalReborrow(_) is || else
+                    continue
+                fi
+                if subject_place std::Option::Some(place) is then
+                    place loan.place.eq
+                else
+                    loan.projection LoanProjection::Direct is
+                fi = direct
+                if direct ! loan.projection LoanProjection::Whole is && then
+                    continue
+                fi
+                for field in path.iter do
+                    field.clone loan
+                        .place
+                        .fields
+                        .push
+                done
+                if project_fields then
+                    LoanProjection::PatternField = loan.projection
+                else
+                    LoanProjection::Whole = loan.projection
+                fi
+                # Check the immediate subject. Each parent pattern handles
+                # its own earlier loans, including their last uses.
+                if
+                    check_conflicts direct &&
+                    loan
+                        .place
+                        .binding
+                        .as_str names common::string_list_contains ! &&
+                    pattern_sources loan.place.is_in ! &&
+                then
+                    if
+                        std::Option[u64]::None names LoanAccess::Exclusive self
+                            .stack
+                            .values
+                            .length
+                        loan.place self.find_conflicting_loan_except.is_some
+                    then
+                        loan.place.clone pattern_sources.push
+                    fi
+                fi
+            done
+        fi
+        pattern_sources
+    }
+
     fn record_pattern_origins
         self:mut$TypeChecker
         binding_id:i64
@@ -14253,54 +14260,47 @@ impl TypeChecker {
                 continue
             fi
             binding_type.capability = capability
-            std::Option[Place]::None = pattern_source
+            std::List[Place]::new = pattern_sources
             BorrowStorage::new = storage
             subject
                 .origins
                 .live
                 .clone = origins
-            function_opt subject.typ binding_name.as_str pattern_value self.pattern_copies_payload = copied
+            self.store subject.typ.dereference binding_name.as_str pattern_value resolve_pattern_payload_type match
+                std::Option::Some(member) => {
+                    function_opt member self.type_is_duplicable
+                    member binding_type.dereference.eq
+                }
+                std::Option::None => false false
+            end = owned_field = copied
             if copied then
                 subject.place self.ownership.canonical_storage subject.origins.live std::Option[std::List[Origin]]::None merge_contained_origins = origins
             elif subject.typ.is_borrow then
                 subject.typ.capability = capability
-                if subject.place std::Option::Some(subject_place) is then
-                    binding_name.as_str subject_place pattern_value get_pattern_binding_place = binding_place
-                    if
-                        binding_type.is_exclusive_borrow binding_name.as_str self.ownership.binding_is_live &&
-                        subject_place.binding.as_str names common::string_list_contains ! &&
-                    then
-                        if
-                            std::Option[u64]::None names LoanAccess::Exclusive self
-                                .stack
-                                .values
-                                .length
-                            binding_place self.find_conflicting_loan_except.is_some
-                        then
-                            binding_place.clone std::Option::Some = pattern_source
-                        fi
-                    fi
-                    if binding_type.is_exclusive_borrow binding_place subject_place.eq ! && then
-                        if binding_place self.resolve_projected_members std::Option::Some(members) is then
-                            members.pop.unwrap = member
-                            if member.typ binding_type.dereference.eq then
-                                binding_place.clone std::Option::Some self.ownership.canonical_storage BorrowStorage::from_place = storage
-                                LoanProjection::PatternField = storage.projection
-                            fi
-                        fi
-                    fi
-                    binding_place subject_place origins project_pattern_origins
-                    binding_place.fields.length subject_place.fields.length - = depth
-                    binding_type.is_exclusive_borrow binding_place std::Option::Some origins self.ownership.add_storage_origins = origins
+                std::List[std::String]::new = path
+                path binding_name.as_str pattern_value get_pattern_binding_path = exact
+                if binding_type.is_exclusive_borrow owned_field && exact && path.is_empty ! && then
                     if
                         subject
                             .origins
                             .storage
-                            .projection LoanProjection::Whole is !
+                            .has_targets
                     then
-                        depth origins storage self.ownership.project_storage_loans
-                    fi
+                        subject
+                            .origins
+                            .storage
+                            .clone
+                    else
+                        subject.place self.ownership.canonical_storage BorrowStorage::from_place
+                    fi = storage
+                    for field in path.iter do
+                        field.as_str storage.project
+                    done
                 fi
+                binding_type.is_exclusive_borrow subject.place origins self.ownership.add_storage_origins = origins
+                binding_type.is_exclusive_borrow binding_name.as_str self.ownership.binding_is_live && = check_conflicts
+                names check_conflicts storage.has_targets path subject.place origins
+                self.project_pattern_loans = pattern_sources
             fi
             if binding_type.is_exclusive_borrow origins.is_some && then
                 binding_id binding_name.as_str origins add_local_reborrow = origins
@@ -14313,13 +14313,13 @@ impl TypeChecker {
                 origins cleanup_origins merge_origins = cleanup_origins
             fi
             storage capability cleanup_origins origins ValueOrigins::from_sources binding_name.as_str self.current_location self.ownership.record_binding_origins
-            if pattern_source.is_some then
+            if pattern_sources.is_empty ! then
                 binding_name self
                     .ownership
                     .binding_loans
                     .get_mut
                     .unwrap = binding
-                pattern_source = binding.pattern_source
+                pattern_sources = binding.pattern_sources
             fi
         done
     }
@@ -14793,11 +14793,6 @@ impl TypeChecker {
                 match_subject.origins.clone = match_origins
                 if match_subject.place std::Option::Some(place) is then
                     place.clone std::Option::Some = match_place
-                elif match_origins.storage.projection LoanProjection::PatternField is then
-                    # A getter through a local alias can lose the local name.
-                    if match_origins.storage.single std::Option::Some(target) is then
-                        target.clone std::Option::Some = match_place
-                    fi
                 fi
                 match_subject self.finish_value_use
                 match_type match_subject resolve_match_subject_type = match_type
@@ -16447,10 +16442,9 @@ impl TypeChecker {
             = resolved_cleanup_origins
             resolved_cleanup_origins resolved_origins ValueOrigins::from_sources = result
             if returned.storage.single std::Option::Some(input) is then
-                true true OriginKind::Place input.clone Origin = dependency
+                true true OriginKind::Place input.clone Origin::new = dependency
                 if layout dependency effect self.find_call_argument std::Option::Some(argument) is then
                     argument self.ownership.exclusive_storage = result.storage
-                    LoanProjection::Whole = result.storage.projection
                 fi
             elif origins.length effect.return_types.get std::Option::Some(typ) is then
                 if typ.is_exclusive_borrow returned.live std::Option::Some(sources) is && then
@@ -16573,6 +16567,7 @@ impl TypeChecker {
                 fallback.origins origins.merge
             fi
             origins return_type self.classify_type_variable_return_origins = origins
+            origins.retain_whole_inputs
             start index + self
                 .stack
                 .values
@@ -18800,7 +18795,7 @@ fn make_borrowed_input_origins
     typ.is_exclusive_borrow name Place::new std::Option[std::List[Origin]]::None add_origin = origins
     if typ.borrow_target std::Option::Some(target) is then
         if target.has_unresolved_type_var store target get_borrow_shape 0 != || then
-            true false OriginKind::InputPayload name Place::new Origin = payload
+            true false OriginKind::InputPayload name Place::new Origin::new = payload
             payload origins append_origin = origins
         fi
     fi
@@ -18844,22 +18839,6 @@ fn resolve_pattern_payload_type
         _ => {}
     end
     std::Option[common::Type]::None
-}
-
-impl TypeChecker {
-    fn pattern_copies_payload
-        self:mut$TypeChecker
-        pattern_value:$common::PatternValue
-        name:$str
-        subject_type:$common::Type
-        function_opt:mut$std::Option[common::Function]
-    -> bool {
-        subject_type.dereference = container_type
-        self.store container_type name pattern_value resolve_pattern_payload_type match
-            std::Option::Some(typ) => function_opt typ self.type_is_duplicable
-            std::Option::None => false
-        end
-    }
 }
 
 # Only aliases from outside the loop survive its back edge. None survive a return.
@@ -19079,6 +19058,7 @@ impl TypedValue {
                     parameter_type.is_exclusive_borrow self.capability ValueCapability::Exclusive is && ||
                 then
                     exclusive origin.with_capability = adjusted
+                    origin.projection = adjusted.projection
                     adjusted origins append_origin = origins
                 fi
             done
@@ -19529,7 +19509,7 @@ impl TypedValue {
                 continue
             fi
             if parameter.name.is_empty ! then
-                true false OriginKind::CallableCaptures parameter.name.as_str Place::new Origin
+                true false OriginKind::CallableCaptures parameter.name.as_str Place::new Origin::new
                 destinations append_origin = destinations
             else
                 false = deferred_captures
@@ -19568,7 +19548,7 @@ impl TypeChecker {
                 mutation_origin.kind OriginKind::Place is argument.capability ValueCapability::Exclusive is &&
             then
                 if argument.place self.ownership.canonical_storage std::Option::Some(place) is then
-                    true true OriginKind::Place place Origin destinations append_origin = destinations
+                    true true OriginKind::Place place Origin::new destinations append_origin = destinations
                 fi
             fi
             if
