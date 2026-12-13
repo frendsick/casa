@@ -206,6 +206,9 @@ struct TypedValue derives std::Clone {
     # can have no single storage place. Keep their direct accesses separate
     # from loans carried in the value's payload.
     borrow_aliases:      std::List[Place]
+    # A direct alias can also reach the join through an opaque return.
+    # Only those aliases keep the whole input loan when reading a field.
+    opaque_aliases:      std::List[Origin]
     # Only direct reads on every path can lend the binding to a later call.
     # A returned borrow may carry exactly the same origins.
     direct_read:         bool
@@ -379,6 +382,17 @@ impl Origin: std::Hashable {
 }
 
 impl Origin {
+    # Projection can change the capability of a loan. Its source is still
+    # the same place and, for local reborrows, the same assignment.
+    fn has_source_in self:$Origin origins:$std::List[Origin] -> bool {
+        for origin in origins.iter do
+            if self.kind origin.kind == self.place origin.place.eq && then
+                true return
+            fi
+        done
+        false
+    }
+
     fn is_current_reborrow self:$Origin bindings:$std::Map[std::String BindingLoans] -> bool {
         if self.place.binding bindings.get std::Option::Some(binding) is else
             false return
@@ -1273,9 +1287,9 @@ fn have_same_pattern_bindings
 }
 
 struct ReceiverAliases {
-    places:      std::List[Place]
-    direct_read: bool
-    storage:     std::List[Place]
+    places:         std::List[Place]
+    opaque_aliases: std::List[Origin]
+    storage:        std::List[Place]
 }
 
 # A copied field keeps only its payload loans. A borrowed field also keeps
@@ -1300,16 +1314,8 @@ fn project_getter_origins
         then
             if duplicable ! then
                 projected.clone projected_aliases.push
-                # A call result can share a source with a direct read on a
-                # different branch. Its storage remains opaque (ADR-0108).
-                # Mixed joins keep whole inputs even for distinct sources.
-                # Track opacity per source if disjoint writes need that precision.
-                if
-                    receiver_aliases.direct_read ! origin
-                        .place
-                        .fields
-                        .is_empty && receiver_aliases.places origin.place.is_in &&
-                then
+                # A call borrowing this same input also keeps it whole (ADR-0108).
+                if receiver_aliases.opaque_aliases origin.has_source_in then
                     false origin.with_capability origins append_origin = origins
                 fi
                 false false origin.kind copy projected Origin origins append_origin = origins
@@ -1466,6 +1472,41 @@ impl TypedValue {
         fi
     }
 
+    fn has_borrow_place self:$TypedValue place:$Place -> bool {
+        if self.place std::Option::Some(direct) is then
+            if direct place.eq then
+                true return
+            fi
+        fi
+        self.borrow_aliases place.is_in
+    }
+
+    # Before combining origins, distinguish a direct access to a binding from
+    # a call or another binding that carries a whole loan of the same input.
+    fn collect_opaque_aliases self:$TypedValue other:$TypedValue aliases:mut$std::List[Origin] {
+        if self.origins.live std::Option::Some(sources) is else
+            return
+        fi
+        for source in sources.iter do
+            if source.kind OriginKind::Place is source.kind OriginKind::LocalReborrow(_) is || else
+                continue
+            fi
+            source.place = place: $Place
+            if place.fields.is_empty ! then
+                continue
+            fi
+            if place self.has_borrow_place then
+                # A nested join already classified this direct alias.
+                self.opaque_aliases source.has_source_in
+            else
+                place other.has_borrow_place
+            fi = opaque
+            if opaque aliases source.has_source_in ! && then
+                source.clone aliases.push
+            fi
+        done
+    }
+
     fn get_borrow_places self:$TypedValue -> std::List[Place] {
         self.borrow_aliases.clone = places
         if self.place std::Option::Some(place) is then
@@ -1486,7 +1527,7 @@ impl TypedValue {
         fi
         for source in items.iter_mut do
             if source.kind OriginKind::LocalReborrow(_) is then
-                if self.get_borrow_places source.place.is_in then
+                if source.place self.has_borrow_place then
                     exclusive = source.exclusive
                 fi
             elif source.kind OriginKind::Place is self.borrow_aliases source.place.is_in && then
@@ -1500,11 +1541,17 @@ impl TypedValue {
             other.place self.place same_optional_place !
             self.direct_read other.direct_read != ||
             self.borrow_aliases.length other.borrow_aliases.length != ||
+            self.opaque_aliases.length other.opaque_aliases.length != ||
         then
             false return
         fi
         for place in self.borrow_aliases.iter do
             if other.borrow_aliases place.is_in ! then
+                false return
+            fi
+        done
+        for source in self.opaque_aliases.iter do
+            if other.opaque_aliases source.has_source_in ! then
                 false return
             fi
         done
@@ -1702,6 +1749,22 @@ impl TypedStack {
                     index value.borrow_aliases.remove drop
                 fi
             done
+            value.opaque_aliases.length = index
+            while 0 index != do
+                1 -= index
+                index value
+                    .opaque_aliases
+                    .get
+                    .unwrap = source
+                if
+                    source
+                        .place
+                        .binding
+                        .as_str name ==
+                then
+                    index value.opaque_aliases.remove drop
+                fi
+            done
         done
     }
 
@@ -1745,6 +1808,12 @@ impl TypedStack {
                 .clone = original_origins
             original_origins candidate_value value.merge_loan_spans
             candidate_value.origins.live original_origins merge_origins = merged_origins
+            if value.capability ValueCapability::Exclusive is then
+                std::List[Origin]::new = opaque_aliases
+                opaque_aliases candidate_value value.collect_opaque_aliases
+                opaque_aliases value candidate_value.collect_opaque_aliases
+                opaque_aliases = value.opaque_aliases
+            fi
             value.direct_read candidate_value.direct_read && = value.direct_read
             if candidate_value value.same_owner_source ! then
                 value.clear_owner_source
@@ -4245,7 +4314,7 @@ impl TypeChecker {
         false std::Map[Origin std::Option[LoanSpan]]::new
         position self.unnamed_callable_origins
         std::Option[i64]::None std::Option[std::String]::None
-        typ.capability false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+        typ.capability false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
         std::List[LiteralRef]::new common::empty_location typ position std::Option::Some TypedValue
     }
 
@@ -4889,7 +4958,7 @@ impl TypeChecker {
         false std::Map[Origin std::Option[LoanSpan]]::new
         ValueOrigins::new
         std::Option[i64]::None std::Option[std::String]::None
-        type_value.capability false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+        type_value.capability false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
         std::List[LiteralRef]::new self.current_location.clone type_value.clone std::Option[u64]::None TypedValue
         self
             .stack
@@ -4958,7 +5027,7 @@ impl TypeChecker {
         fi
         std::List[std::String]::new
         std::Set[CallableTarget]::new
-        false loan_spans origins source binding capability type_value.is_exclusive_borrow std::List[Place]::new std::Option[Place]::None place
+        false loan_spans origins source binding capability type_value.is_exclusive_borrow std::List[Origin]::new std::List[Place]::new std::Option[Place]::None place
         std::List[LiteralRef]::new self.current_location.clone stack_type
         std::Option[u64]::None TypedValue
         self
@@ -4981,7 +5050,7 @@ impl TypeChecker {
         true std::Map[Origin std::Option[LoanSpan]]::new
         ValueOrigins::new
         std::Option[i64]::None std::Option[std::String]::None
-        ValueCapability::Owned false std::List[Place]::new
+        ValueCapability::Owned false std::List[Origin]::new std::List[Place]::new
         std::Option[Place]::None std::Option[Place]::None literals
         self.current_location.clone type_value.clone std::Option[u64]::None TypedValue
         self
@@ -5294,7 +5363,7 @@ impl TypeChecker {
             false std::Map[Origin std::Option[LoanSpan]]::new
             ValueOrigins::new
             std::Option[i64]::None std::Option[std::String]::None
-            ValueCapability::Owned false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+            ValueCapability::Owned false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
             std::List[LiteralRef]::new common::empty_location common::Type::Missing std::Option[u64]::None TypedValue return
         fi
         self
@@ -5352,7 +5421,7 @@ impl TypeChecker {
                 false std::Map[Origin std::Option[LoanSpan]]::new
                 ValueOrigins::new
                 std::Option[i64]::None std::Option[std::String]::None
-                ValueCapability::Owned false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+                ValueCapability::Owned false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
                 std::List[LiteralRef]::new common::empty_location inferred std::Option[u64]::None TypedValue return
             fi
         fi
@@ -5684,7 +5753,7 @@ impl TypeChecker {
                 false std::Map[Origin std::Option[LoanSpan]]::new
                 ValueOrigins::new
                 std::Option[i64]::None std::Option[std::String]::None
-                resolved.capability false std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
+                resolved.capability false std::List[Origin]::new std::List[Place]::new std::Option[Place]::None std::Option[Place]::None
                 literals.clone self.current_location.clone resolved std::Option[u64]::None TypedValue
                 self
                     .stack
@@ -7668,7 +7737,7 @@ impl TypeChecker {
         std::Option[std::String]::None = field
         CallResultUse::Value = getter_use
         std::Option[Place]::None = projected_place
-        std::List[Place]::new false std::List[Place]::new ReceiverAliases = receiver_aliases
+        std::List[Place]::new std::List[Origin]::new std::List[Place]::new ReceiverAliases = receiver_aliases
         ValueCapability::Shared = receiver_capability
         if
             operation StackOperation::Call(name _ result_use) is
@@ -7691,7 +7760,7 @@ impl TypeChecker {
             if field.clone std::Option::Some(field_name) is then
                 result_use copy = getter_use
                 receiver_value.capability = receiver_capability
-                receiver_value.direct_read = receiver_aliases.direct_read
+                receiver_value.opaque_aliases.clone = receiver_aliases.opaque_aliases
                 receiver_value.borrow_aliases.clone = receiver_aliases.places
                 receiver_aliases.storage receiver_value self.include_receiver_projections
                 if receiver_value.place std::Option::Some(place) is then
