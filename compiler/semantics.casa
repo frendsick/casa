@@ -124,6 +124,12 @@ struct FieldOrigins derives std::Clone {
     sources: ValueOrigins
 }
 
+enum FieldTarget {
+    Known(std::Option[std::List[Origin]])
+    Possible(std::Option[std::List[Origin]])
+    Follow(Place)
+}
+
 impl ValueOrigins {
     fn new -> ValueOrigins {
         std::Option[std::List[Origin]]::None std::Option[std::List[Origin]]::None ValueOrigins::from_sources
@@ -142,10 +148,37 @@ impl ValueOrigins {
         }
     }
 
-    # Field records partition the sources of a locally constructed struct.
-    # An opaque write or a join can lose that partition. Keep the union then.
-    fn replace_field self:mut$ValueOrigins path:$Place index:u64 replacement:$ValueOrigins -> bool {
-        false = changed
+    # A call can supply only the union of an aggregate's loans. In a
+    # single-field struct the entire union belongs to that field.
+    fn init_single_field self:mut$ValueOrigins typ:$common::Type store:mut$common::SymbolStore {
+        if typ common::Type::Generic is ! store typ get_borrow_shape 0 == || then
+            return
+        fi
+        if typ.match_base store.structs.get std::Option::Some(definition) is else
+            return
+        fi
+        if definition.members.length 1 != then
+            return
+        fi
+        0 definition
+            .members
+            .get
+            .unwrap
+            .name
+            .clone = name
+        self.clone name FieldOrigins self.fields.push
+        store typ common::find_drop_function_name.is_some = self.observes_fields
+    }
+
+    # Resolution has already checked each path component. A stored alias
+    # before the leaf follows the changed payload and keeps its own storage.
+    fn update_field
+        self:mut$ValueOrigins
+        path:$Place
+        index:u64
+        replacement:$ValueOrigins
+        previous:$std::Option[std::List[Origin]]
+    {
         index path
             .fields
             .get
@@ -156,16 +189,19 @@ impl ValueOrigins {
             fi
             if index 1 + path.fields.length == then
                 replacement.clone = field.sources
-            elif replacement index 1 + path field.sources.replace_field ! then
-                false return
+            elif
+                field
+                    .sources
+                    .storage
+                    .is_some
+            then
+                replacement.live previous field.sources.refresh_alias
+            else
+                previous replacement index 1 + path field.sources.update_field
             fi
-            true = changed
             break
         done
-        if changed then
-            self.rebuild_sources
-        fi
-        changed
+        self.rebuild_sources
     }
 
     fn rebuild_sources self:mut$ValueOrigins {
@@ -181,11 +217,15 @@ impl ValueOrigins {
 
     # An exclusive alias follows the payload in its storage. A saved shared
     # value has its own sources and never participates in this update.
-    fn refresh_alias self:mut$ValueOrigins previous:$ValueOrigins current:$ValueOrigins {
+    fn refresh_alias
+        self:mut$ValueOrigins
+        previous:$std::Option[std::List[Origin]]
+        current:$std::Option[std::List[Origin]]
+    {
         std::Option[std::List[Origin]]::None = retained
         if self.live std::Option::Some(sources) is then
             for source in sources.iter do
-                if previous.live std::Option::Some(old) is then
+                if previous std::Option::Some(old) is then
                     if old source.has_source_in then
                         continue
                     fi
@@ -193,58 +233,8 @@ impl ValueOrigins {
                 source.clone retained append_origin = retained
             done
         fi
-        current.live retained merge_origins = self.live
+        current retained merge_origins = self.live
         std::Option[std::List[Origin]]::None = self.cleanup
-    }
-
-    fn refresh_stored_aliases
-        self:mut$ValueOrigins
-        target:$Place
-        previous:$ValueOrigins
-        current:$ValueOrigins
-    -> bool {
-        false = changed
-        for field in self.fields.iter_mut do
-            if field.sources.storage std::Option::Some(place) is then
-                if target place.contains then
-                    current previous field.sources.refresh_alias
-                    true = changed
-                fi
-            elif current previous target field.sources.refresh_stored_aliases then
-                true = changed
-            fi
-        done
-        if changed then
-            self.rebuild_sources
-        fi
-        changed
-    }
-
-    fn field_storage self:$ValueOrigins path:$Place index:u64 -> std::Option[Place] {
-        if index 1 + path.fields.length >= then
-            std::Option[Place]::None return
-        fi
-        if
-            index path
-                .fields
-                .get
-                .unwrap
-                .as_str self.find_field std::Option::Some(field) is
-        else
-            std::Option[Place]::None return
-        fi
-        if field.storage std::Option::Some(place) is then
-            place.clone = result
-            for offset in path.fields.length index 1 + std::Range::new do
-                offset path
-                    .fields
-                    .get
-                    .unwrap
-                    .clone result.fields.push
-            done
-            result std::Option::Some return
-        fi
-        index 1 + path field.field_storage
     }
 
     fn clone_for_summary self:$ValueOrigins -> ValueOrigins {
@@ -288,20 +278,32 @@ impl ValueOrigins {
         true
     }
 
-    fn projected_field self:$ValueOrigins path:$Place index:u64 -> std::Option[$ValueOrigins] {
-        if
-            index path
-                .fields
-                .get
-                .unwrap
-                .as_str self.find_field std::Option::Some(field) is
-        else
-            std::Option[$ValueOrigins]::None return
+    # Stop at the first stored reference or missing field. The caller
+    # follows known storage and uses the remaining loans for ambiguous writes.
+    fn walk_fields self:$ValueOrigins path:$Place index:u64 -> FieldTarget {
+        index path
+            .fields
+            .get
+            .unwrap
+            .as_str = name
+        if name self.find_field std::Option::Some(field) is else
+            self.live.clone FieldTarget::Possible return
         fi
         if index 1 + path.fields.length == then
-            field std::Option::Some return
+            field.live.clone FieldTarget::Known return
         fi
-        index 1 + path field.projected_field
+        if field.storage std::Option::Some(storage) is then
+            storage.clone = target
+            for offset in path.fields.length index 1 + std::Range::new do
+                offset path
+                    .fields
+                    .get
+                    .unwrap
+                    .clone target.fields.push
+            done
+            target FieldTarget::Follow return
+        fi
+        index 1 + path field.walk_fields
     }
 
     fn find_field self:$ValueOrigins name:$str -> std::Option[$ValueOrigins] {
@@ -1817,12 +1819,8 @@ impl TypedValue {
         std::Option[LoanSpan]::None origin.clone self.loan_spans.set
     }
 
-    fn merge_loan_spans
-        self:mut$TypedValue
-        candidate:$TypedValue
-        original_origins:$std::Option[std::List[Origin]]
-    {
-        if original_origins std::Option::Some(original_items) is then
+    fn merge_loan_spans self:mut$TypedValue candidate:$TypedValue {
+        if self.origins.live std::Option::Some(original_items) is then
             for original_origin in original_items.iter do
                 if original_origin self.loan_spans.has ! then
                     std::Option[LoanSpan]::None original_origin.clone self.loan_spans.set
@@ -1833,7 +1831,7 @@ impl TypedValue {
             return
         fi
         for candidate_origin in candidate_origins.iter do
-            if original_origins std::Option::Some(known_origins) is then
+            if self.origins.live std::Option::Some(known_origins) is then
                 if candidate_origin known_origins contains_origin then
                     candidate_origin candidate self.merge_shared_loan_span
                     continue
@@ -2020,18 +2018,14 @@ impl TypedStack {
                 .values
                 .get
                 .unwrap = candidate_value
-            value
-                .origins
-                .live
-                .clone = original_origins
-            original_origins candidate_value value.merge_loan_spans
-            candidate_value.origins.live original_origins merge_origins = merged_origins
+            candidate_value value.merge_loan_spans
             if value.capability ValueCapability::Exclusive is then
                 std::List[Origin]::new = opaque_aliases
                 opaque_aliases candidate_value value.collect_opaque_aliases
                 opaque_aliases value candidate_value.collect_opaque_aliases
                 opaque_aliases = value.opaque_aliases
             fi
+            candidate_value.origins value.origins.merge
             value.direct_read candidate_value.direct_read && = value.direct_read
             if candidate_value value.same_owner_source ! then
                 value.clear_owner_source
@@ -2041,13 +2035,19 @@ impl TypedStack {
                     # destination. Keep it here before clearing the only place.
                     if value.place std::Option::Some(place) is then
                         if place.fields.is_empty ! then
-                            true place merged_origins add_origin = merged_origins
+                            true place value
+                                .origins
+                                .live
+                                .clone add_origin = value.origins.live
                         fi
                         place.clone value.borrow_aliases.push
                     fi
                     if candidate_value.place std::Option::Some(incoming) is then
                         if incoming.fields.is_empty ! then
-                            true incoming merged_origins add_origin = merged_origins
+                            true incoming value
+                                .origins
+                                .live
+                                .clone add_origin = value.origins.live
                         fi
                         incoming value.add_borrow_alias
                     fi
@@ -2061,18 +2061,6 @@ impl TypedStack {
             if candidate_value.address_place value.address_place same_optional_place ! then
                 std::Option[Place]::None = value.address_place
             fi
-            if candidate_value.origins value.origins.merge_fields ! then
-                std::List[FieldOrigins]::new = value.origins.fields
-            fi
-            if value.origins.storage candidate_value.origins.storage same_optional_place ! then
-                std::Option[Place]::None = value.origins.storage
-            fi
-            merged_origins = value.origins.live
-            candidate_value.origins.cleanup value
-                .origins
-                .cleanup
-                .clone merge_origins
-            = value.origins.cleanup
             for candidate_literal in candidate_value.literals.iter do
                 if candidate_literal value.literals contains_literal ! then
                     candidate_literal.clone value.literals.push
@@ -3152,16 +3140,41 @@ impl OwnershipChecker {
         sources:mut$ValueOrigins
         value:$TypedValue
         typ:$common::Type
+        store:mut$common::SymbolStore
     {
         if typ.is_exclusive_borrow then
             value self.exclusive_storage = sources.storage
         elif typ.is_borrow ! then
-            value
-                .origins
-                .fields
-                .clone = sources.fields
-            value.origins.observes_fields = sources.observes_fields
+            if
+                value
+                    .origins
+                    .fields
+                    .is_empty
+            then
+                store typ sources.init_single_field
+            else
+                value
+                    .origins
+                    .fields
+                    .clone = sources.fields
+                value.origins.observes_fields = sources.observes_fields
+            fi
         fi
+    }
+
+    fn field_sources
+        self:$OwnershipChecker
+        value:$TypedValue
+        typ:$common::Type
+        store:mut$common::SymbolStore
+    -> ValueOrigins {
+        typ value std::Option[std::List[Origin]]::None self.merge_destination_origins = live
+        value
+            .origins
+            .cleanup
+            .clone live ValueOrigins::from_sources = sources
+        store typ value sources self.record_field_sources
+        sources
     }
 
     fn canonical_storage self:$OwnershipChecker storage:$std::Option[Place] -> std::Option[Place] {
@@ -6958,25 +6971,26 @@ impl TypeChecker {
         projected = view.address_place
     }
 
-    # Copying a stored shared reference keeps its own source. In particular,
-    # assigning it to a sibling must not put that sibling's old source back.
-    fn stored_field_sources
-        self:$TypeChecker
-        projected:$std::Option[Place]
-    -> std::Option[std::List[Origin]] {
-        if projected self.ownership.canonical_storage std::Option::Some(path) is else
-            std::Option[std::List[Origin]]::None return
-        fi
-        if path.fields.is_empty then
-            std::Option[std::List[Origin]]::None return
-        fi
-        if path.binding.as_str self.ownership.find_binding_loans std::Option::Some(binding) is else
-            std::Option[std::List[Origin]]::None return
-        fi
-        if 0 path binding.origins.projected_field std::Option::Some(field) is then
-            field.live.clone return
-        fi
-        std::Option[std::List[Origin]]::None
+    # Reads and writes follow the same path through stored exclusive borrows.
+    # Retain each hop so a write can refresh its holders in reverse order.
+    fn resolve_field self:$TypeChecker path:Place holders:mut$std::List[Place] -> FieldTarget {
+        while
+            holders.length self
+                .ownership
+                .binding_loans
+                .length <
+        do
+            if path.binding.as_str self.ownership.find_binding_loans std::Option::Some(binding) is else
+                break
+            fi
+            0 path binding.origins.walk_fields = target
+            path holders.push
+            if target FieldTarget::Follow(next) is else
+                target return
+            fi
+            next = path
+        done
+        std::Option[std::List[Origin]]::None FieldTarget::Possible
     }
 
     pub fn finish_struct_getter
@@ -7023,18 +7037,21 @@ impl TypeChecker {
         fi
         if duplicable value_type.is_shared_borrow && then
             if projected_place.is_some then
-                projected_place self.stored_field_sources
+                projected_place self.ownership.canonical_storage
             else
-                receiver_aliases.projected_storage self.stored_field_sources
-            fi = sources
-            if sources std::Option::Some(stored) is then
-                value_index self
-                    .stack
-                    .values
-                    .get_mut
-                    .unwrap = result
-                stored std::Option::Some = result.origins.live
-                return
+                receiver_aliases.projected_storage.clone
+            fi = storage
+            if storage std::Option::Some(path) is then
+                std::List[Place]::new = holders
+                if holders path self.resolve_field FieldTarget::Known(stored) is then
+                    value_index self
+                        .stack
+                        .values
+                        .get_mut
+                        .unwrap = result
+                    stored = result.origins.live
+                    return
+                fi
             fi
         fi
         value_type.has_unresolved_type_var
@@ -7756,7 +7773,7 @@ impl TypeChecker {
         self:mut$TypeChecker
         storage:$Place
         origins:$ValueOrigins
-        previous:$std::Option[ValueOrigins]
+        previous:$std::Option[std::List[Origin]]
     {
         std::List[std::String]::new = aliases
         for
@@ -7777,14 +7794,7 @@ impl TypeChecker {
                 .binding_loans
                 .get_mut
                 .unwrap = alias
-            if previous std::Option::Some(old) is then
-                origins old alias.origins.refresh_alias
-            else
-                origins.live alias
-                    .origins
-                    .live
-                    .clone merge_origins = alias.origins.live
-            fi
+            origins.live previous alias.origins.refresh_alias
             self.current_location.clone std::Option::Some = alias.location
         done
         origins storage self.retain_pending_origins
@@ -7831,6 +7841,14 @@ impl TypeChecker {
         stored destination.clone self.mutation_summaries.set
     }
 
+    fn is_external_binding name:$str function_opt:$std::Option[common::Function] -> bool {
+        if function_opt std::Option::Some(function) is then
+            name function.captures common::variable_list_contains function_opt name is_function_parameter ||
+        else
+            false
+        fi
+    }
+
     fn retain_stored_origins
         self:mut$TypeChecker
         destination:$Origin
@@ -7872,14 +7890,13 @@ impl TypeChecker {
             fi
         fi
         function_opt origins name self.check_capture_store
-        function_opt name is_function_parameter = external
-        if function_opt std::Option::Some(function) is then
-            name function.captures common::variable_list_contains external || = external
-        fi
+        function_opt name TypeChecker::is_external_binding = external
         if destination.kind OriginKind::Place is typ.is_borrow ! && then
-            self.store typ.has_exclusive_borrow external && = external
-        fi
-        if external then
+            self.store typ.has_exclusive_borrow external &&
+        else
+            external
+        fi = publishes_write
+        if publishes_write then
             if function_opt std::Option::Some(function) is then
                 function name origins self.validate_stored_return_origins
             fi
@@ -7900,9 +7917,13 @@ impl TypeChecker {
         elif typ.has_unresolved_type_var self.store typ does_cleanup_observe_borrow || then
             origins.live retained_cleanup merge_origins = retained_cleanup
         fi
-        storage capability retained_cleanup.clone retained ValueOrigins::from_sources name self.current_location
+        retained_cleanup.clone retained ValueOrigins::from_sources = updated
+        if external ! then
+            self.store typ updated.init_single_field
+        fi
+        storage capability updated name self.current_location
         self.ownership.record_binding_origins
-        std::Option[ValueOrigins]::None retained_cleanup origins.live.clone ValueOrigins::from_sources destination.place
+        std::Option[std::List[Origin]]::None retained_cleanup origins.live.clone ValueOrigins::from_sources destination.place
         self.retain_live_storage_origins
     }
 
@@ -7994,175 +8015,109 @@ impl TypeChecker {
         function_opt captured captured_value self.retain_mutable_argument_origins
     }
 
-    # A call can return an aggregate with only a union of input loans.
-    # A single-field struct has exactly one place for that whole payload.
-    # Larger opaque results need field-specific call summaries (ADR-0175).
-    fn recover_single_field self:mut$TypeChecker place:$Place -> bool {
-        if place.fields.length 1 != then
-            false return
-        fi
-        if place.binding.as_str self.scope.lookup std::Option::Some(typ) is else
-            false return
-        fi
-        if typ.is_borrow then
-            false return
-        fi
-        if
-            typ.match_base self
-                .store
-                .structs
-                .get std::Option::Some(definition) is
-        else
-            false return
-        fi
-        if definition.members.length 1 != then
-            false return
-        fi
-        0 definition
-            .members
-            .get
-            .unwrap
-            .name
-            .clone = name
-        if
-            0 place
-                .fields
-                .get
-                .unwrap name !=
-        then
-            false return
-        fi
-        place.binding self
-            .ownership
-            .binding_loans
-            .get_mut
-            .unwrap = binding
-        binding.origins.clone name FieldOrigins binding
-            .origins
-            .fields
-            .push
-        self.store typ common::find_drop_function_name.is_some = binding.origins.observes_fields
+    # Only local storage can be replaced without publishing a mutation
+    # to the caller. A parameter or capture still needs the ordinary summary.
+    fn local_field_path
+        self:$TypeChecker
+        path:$std::List[Place]
+        function_opt:$std::Option[common::Function]
+    -> bool {
+        for place in path.iter do
+            place.binding.as_str = name
+            if function_opt name TypeChecker::is_external_binding then
+                false return
+            fi
+            if
+                name self
+                    .ownership
+                    .find_binding_loans
+                    .unwrap
+                    .capability ValueCapability::Owned is !
+            then
+                false return
+            fi
+        done
         true
     }
 
-    # A generated setter overwrites one named field. Check the original
-    # loans until the assignment has passed the call's access checks.
-    fn replace_stored_field
-        self:mut$TypeChecker
-        receiver:$TypedValue
-        name:$str
-        replacement:$ValueOrigins
-        function_opt:$std::Option[common::Function]
-    -> bool {
-        if receiver self.ownership.exclusive_storage std::Option::Some(place) is else
-            false return
-        fi
-        # Follow stored exclusive references to their owner. Keep the path
-        # through each holder so its aliases see the new sources as well.
-        name.to_str place.fields.push
-        std::List[Place]::new = holders
-        false = unpartitioned
-        while true do
-            place.binding.as_str = owner
-            if function_opt owner is_function_parameter then
-                false return
-            fi
-            if function_opt std::Option::Some(function) is then
-                if owner function.captures common::variable_list_contains then
-                    false return
-                fi
-            fi
-            if owner self.ownership.find_binding_loans std::Option::Some(root) is else
-                false return
-            fi
-            if root.capability ValueCapability::Owned is ! then
-                false return
-            fi
-            if
-                root
-                    .origins
-                    .fields
-                    .is_empty
-            then
-                true = unpartitioned
-                break
-            fi
-            if 0 place root.origins.field_storage std::Option::Some(storage) is else
-                break
-            fi
-            if
-                holders.length self
-                    .ownership
-                    .binding_loans
-                    .length >=
-            then
-                false return
-            fi
-            place holders.push
-            storage.clone = place
-        done
-        if unpartitioned then
-            if place self.recover_single_field ! then
-                false return
-            fi
-        fi
-        place.binding self
-            .ownership
-            .binding_loans
-            .get_mut
-            .unwrap = binding
-        binding.origins.clone std::Option::Some = previous
-        if replacement 0 place binding.origins.replace_field ! then
-            false return
-        fi
-        binding.origins.clone = current
-        previous current place self.retain_live_storage_origins
-        while holders.is_empty ! do
-            holders.pop.unwrap = holder
-            holder.binding self
+    fn replace_stored_field self:mut$TypeChecker path:std::List[Place] replacement:ValueOrigins {
+        std::Option[std::List[Origin]]::None = previous
+        while path.is_empty ! do
+            path.pop.unwrap = place
+            place.binding self
                 .ownership
                 .binding_loans
                 .get_mut
-                .unwrap = parent
-            parent.origins.clone std::Option::Some = before
-            current previous.unwrap place parent.origins.refresh_stored_aliases drop
-            parent.origins.clone = current
+                .unwrap = binding
+            binding
+                .origins
+                .live
+                .clone = before
+            previous replacement 0 place binding.origins.update_field
+            binding.origins.clone = replacement
             before = previous
-            holder = place
-            previous current place self.retain_live_storage_origins
+            previous replacement place self.retain_live_storage_origins
         done
-        true
     }
 
+    # The setter consumes the receiver and one field value. Even an
+    # exclusive field value is stored, never written through.
     fn retain_setter_origins
         self:mut$TypeChecker
-        receiver:$TypedValue
         field:$str
-        origins:$ValueOrigins
+        typ:$common::Type
         function_opt:mut$std::Option[common::Function]
     {
-        if function_opt origins field receiver self.replace_stored_field then
+        if typ.has_unresolved_type_var ! self.store typ get_borrow_shape 0 == && then
             return
         fi
-        # A getter reborrows the receiver. The stored reference still
-        # identifies the possible exclusive targets after a control-flow join.
-        if receiver.type_value.is_exclusive_borrow then
-            if
-                receiver self.ownership.exclusive_storage self.stored_field_sources std::Option::Some(sources) is
-            then
-                for destination in sources.iter do
+        self
+            .stack
+            .values
+            .length = depth
+        depth 1 - self
+            .stack
+            .values
+            .get
+            .unwrap
+            .clone = receiver
+        depth 2 - self
+            .stack
+            .values
+            .get
+            .unwrap = input
+        self.store typ input self.ownership.field_sources = origins
+        if receiver self.ownership.exclusive_storage std::Option::Some(place) is then
+            field.to_str place.fields.push
+            std::List[Place]::new = path
+            path place self.resolve_field = target
+            if target FieldTarget::Known(_) is then
+                if function_opt path self.local_field_path then
+                    origins path self.replace_stored_field
+                    return
+                fi
+            elif target FieldTarget::Possible(std::Option::Some(destinations)) is then
+                for destination in destinations.iter do
                     if destination.exclusive then
                         function_opt origins destination self.retain_stored_origins
                     fi
                 done
             fi
+            # The receiver below covers the first hop. Every other holder
+            # can also observe a write through an ambiguous reference.
+            for index in path.length 1 std::Range::new do
+                true true OriginKind::Place index path
+                    .get
+                    .unwrap
+                    .clone Origin = holder
+                function_opt origins holder self.retain_stored_origins
+            done
         fi
         function_opt origins receiver self.retain_mutable_argument_origins
     }
 
     fn retain_mutable_call_origins
         self:mut$TypeChecker
-        operation:$StackOperation
         effect:$common::StackEffect
         bindings:$std::Map[std::String common::Type]
         extra:$ValueOrigins
@@ -8190,37 +8145,16 @@ impl TypeChecker {
                 continue
             fi
             extra index bindings effect self.collect_stored_call_origins = origins
+            if origins.live.is_none origins.cleanup.is_none && then
+                continue
+            fi
             depth 1 - index - self
                 .stack
                 .values
                 .get
                 .unwrap
                 .clone = value
-            if index 0 == depth 2 >= && operation StackOperation::Call(name _ _) is && then
-                if
-                    common::MemberAccessKind::Write value.type_value name self.find_struct_accessor_field std::Option::Some(field) is
-                then
-                    bindings 1 effect
-                        .parameters
-                        .get
-                        .unwrap
-                        .typ
-                        .substitute = field_type
-                    depth 2 - self
-                        .stack
-                        .values
-                        .get
-                        .unwrap = input
-                    field_type input origins self.ownership.record_field_sources
-                    function_opt origins field.as_str value self.retain_setter_origins
-                    # An exclusive second argument is the new field value.
-                    # The generated setter never writes through it.
-                    return
-                fi
-            fi
-            if origins.live.is_some origins.cleanup.is_some || then
-                function_opt origins value self.retain_mutable_argument_origins
-            fi
+            function_opt origins value self.retain_mutable_argument_origins
         done
     }
 
@@ -8236,6 +8170,7 @@ impl TypeChecker {
             effect self.check_constant_array_index
         fi
         std::Option[std::String]::None = field
+        std::Option[std::String]::None = setter
         CallResultUse::Value = getter_use
         std::Option[Place]::None = projected_place
         std::List[Place]::new std::List[Origin]::new std::List[Place]::new std::Option[Place]::None ReceiverAliases = receiver_aliases
@@ -8258,6 +8193,14 @@ impl TypeChecker {
                 .unwrap = receiver_value
             common::MemberAccessKind::Read receiver_value.type_value name
             self.find_struct_accessor_field = field
+            if
+                field.is_none self
+                    .stack
+                    .values
+                    .length 2 >= &&
+            then
+                common::MemberAccessKind::Write receiver_value.type_value name self.find_struct_accessor_field = setter
+            fi
             if field.clone std::Option::Some(field_name) is then
                 result_use copy = getter_use
                 receiver_value.capability = receiver_capability
@@ -8374,7 +8317,17 @@ impl TypeChecker {
             type_variable_cleanup: type_variable_cleanup_origins
         } = return_origin_sources
         if self.checks operation.needs_mutable_origins then
-            function_opt ValueOrigins::new bindings effect operation self.retain_mutable_call_origins
+            if setter std::Option::Some(name) is then
+                bindings 1 effect
+                    .parameters
+                    .get
+                    .unwrap
+                    .typ
+                    .substitute = field_type
+                function_opt field_type name.as_str self.retain_setter_origins
+            else
+                function_opt ValueOrigins::new bindings effect self.retain_mutable_call_origins
+            fi
         fi
         # Simple case: no type or constant parameters
         if has_generic_parameters ! then
@@ -9699,7 +9652,7 @@ impl TypeChecker {
                 .values
                 .get
                 .unwrap = source
-            typ source origins self.ownership.record_field_sources
+            self.store typ source origins self.ownership.record_field_sources
         fi
         origins
     }
@@ -13020,7 +12973,7 @@ impl TypeChecker {
                 live: function_value.place self.ownership.canonical_storage function_value.origins.live callable_capture_origins
                 cleanup: function_value.place self.ownership.canonical_storage function_value.origins.cleanup callable_capture_origins
             } = captured
-            function_opt captured mutation_bindings effect StackOperation::Exec self.retain_mutable_call_origins
+            function_opt captured mutation_bindings effect self.retain_mutable_call_origins
             function_opt function_value self.retain_callable_capture_writes
             function_opt effect self.retain_callable_argument_writes
         fi
@@ -14447,19 +14400,10 @@ impl TypeChecker {
         inputs self.check_aggregate_borrows
         ValueOrigins::new = origins
         for input in inputs.iter do
-            input.typ input.value std::Option[std::List[Origin]]::None self.ownership.merge_destination_origins = live
-            live origins.live.clone merge_origins = origins.live
-            input
-                .value
-                .origins
-                .cleanup origins.cleanup.clone merge_origins = origins.cleanup
+            self.store input.typ input.value self.ownership.field_sources = sources
+            sources.live origins.live.clone merge_origins = origins.live
+            sources.cleanup origins.cleanup.clone merge_origins = origins.cleanup
             if input.field.is_empty ! then
-                input
-                    .value
-                    .origins
-                    .cleanup
-                    .clone live ValueOrigins::from_sources = sources
-                input.typ input.value sources self.ownership.record_field_sources
                 sources input.field.clone FieldOrigins origins.fields.push
             fi
         done
