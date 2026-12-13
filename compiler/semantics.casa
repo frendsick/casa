@@ -44,6 +44,12 @@ enum CallOriginMode derives std::Copy {
     ContainedExclusive
 }
 
+enum CallConsumer {
+    Value
+    Assignment
+    Source($source_body::SourceNode)
+}
+
 enum CallResultUse derives std::Copy {
     Value
     FieldReceiver
@@ -52,7 +58,7 @@ enum CallResultUse derives std::Copy {
 # Execution removes the callable before applying its effect. The operation
 # still determines how to check the arguments and propagate stored borrows.
 enum StackOperation {
-    Call($str common::FunctionRole CallResultUse)
+    Call($str common::FunctionRole CallConsumer)
     DeferredMethod($str)
     Exec
     FunctionReference
@@ -7039,8 +7045,8 @@ impl TypeChecker {
             .unwrap
             .type_value
             .clone = value_type
-        # Assignment continues through the field's storage even for a Copy
-        # struct. Reading a stored borrow still uses its declared capability.
+        # A chain projects through storage even for a Copy struct. Reading
+        # a stored borrow still uses its declared capability.
         if result_use CallResultUse::FieldReceiver is value_type.is_borrow ! && then
             false
         else
@@ -8173,6 +8179,51 @@ impl TypeChecker {
         done
     }
 
+    # Only consecutive generated accessors extend the field path. A control
+    # flow boundary, ordinary call or stored reference ends the chain.
+    fn getter_result_use
+        self:$TypeChecker
+        consumer:$CallConsumer
+        result:$common::Type
+    -> CallResultUse {
+        if consumer CallConsumer::Assignment is then
+            CallResultUse::FieldReceiver return
+        fi
+        if consumer CallConsumer::Source(source_body::SourceNode::Leaf(next)) is else
+            CallResultUse::Value return
+        fi
+        if next.term source_body::SourceTerm::Call(syntax name _) is else
+            CallResultUse::Value return
+        fi
+        if result common::Type::Generic(struct_type) is else
+            CallResultUse::Value return
+        fi
+        syntax match
+            source_body::CallSyntax::Method => {
+                if
+                    self.store result name.as_str rules::find_semantic_method_function std::Option::Some(target) is
+                else
+                    CallResultUse::Value return
+                fi
+                target.as_str self
+                    .store
+                    .member_accessors
+                    .get_str
+            }
+            source_body::CallSyntax::Invoke => name.as_str self
+                .store
+                .member_accessors
+                .get_str
+            source_body::CallSyntax::Reference => CallResultUse::Value return
+        end = accessor
+        if accessor std::Option::Some(field) is then
+            if field.member.struct_name struct_type.base == then
+                CallResultUse::FieldReceiver return
+            fi
+        fi
+        CallResultUse::Value
+    }
+
     fn apply_stack_effect
         self:mut$TypeChecker
         effect:$common::StackEffect
@@ -8191,7 +8242,7 @@ impl TypeChecker {
         std::List[Place]::new std::List[Origin]::new std::List[Place]::new std::Option[Place]::None ReceiverAliases = receiver_aliases
         ValueCapability::Shared = receiver_capability
         if
-            operation StackOperation::Call(name _ result_use) is
+            operation StackOperation::Call(name _ _) is
             0 self
                 .stack
                 .values
@@ -8217,7 +8268,6 @@ impl TypeChecker {
                 common::MemberAccessKind::Write receiver_value.type_value name self.find_struct_accessor_field = setter
             fi
             if field.clone std::Option::Some(field_name) is then
-                result_use copy = getter_use
                 receiver_value.capability = receiver_capability
                 receiver_value.opaque_aliases.clone = receiver_aliases.opaque_aliases
                 receiver_value.borrow_aliases.clone = receiver_aliases.places
@@ -8279,6 +8329,9 @@ impl TypeChecker {
         false = returns_unresolved_type
         for return_type in effect.return_types.iter do
             bindings return_type.substitute = resolved_return
+            if field.is_some operation StackOperation::Call(_ _ consumer) is && then
+                resolved_return consumer self.getter_result_use = getter_use
+            fi
             if common::make_ptr_type resolved_return.eq then
                 true = self.has_raw_storage
             fi
@@ -8307,7 +8360,7 @@ impl TypeChecker {
             shared_mode bindings effect self.collect_call_origins = shared_origins
             exclusive_mode bindings effect self.collect_call_origins = exclusive_origins
             operation bindings effect self.report_call_borrow_conflicts = reported
-            # An intermediate getter in an assignment only projects storage.
+            # An intermediate getter only projects storage.
             # Its consumer checks the full path, including any overlapping parent.
             if getter_use CallResultUse::Value is then
                 operation reported bindings effect self.check_live_borrow_conflicts
@@ -12844,6 +12897,7 @@ impl TypeChecker {
         emitted_ops:mut$std::List[common::Op]
         function_opt:mut$std::Option[common::Function]
         fn_name:$str
+        consumer:CallConsumer
     {
         self.infer_parameters self.checks self.diagnostics self.store fn_name ensure_checked_function = fn_opt
         if fn_opt std::Option::Some(function) is else
@@ -12872,7 +12926,7 @@ impl TypeChecker {
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
         CallStackLayout::ArgumentsOnly bound_effect fn_name self.add_stack_aware_call
         = return_summary
-        CallResultUse::Value role fn_name StackOperation::Call = operation
+        consumer role fn_name StackOperation::Call = operation
         binding_conflicts function_opt op.type_hint.clone operation effect
         self.apply_stack_effect
         function_opt return_summary self.apply_call_return_summary
@@ -13199,10 +13253,11 @@ impl TypeChecker {
         op:mut$common::Op
         emitted_ops:mut$std::List[common::Op]
         function_opt:mut$std::Option[common::Function]
+        consumer:CallConsumer
     {
         op.value.clone match
             common::OpValue::FnCall(fn_name) => {
-                fn_name.as_str function_opt emitted_ops op self.check_function_call
+                consumer fn_name.as_str function_opt emitted_ops op self.check_function_call
             }
             common::OpValue::FnExec | common::OpValue::FnExecOwned => {
                 function_opt emitted_ops op self.check_function_execution
@@ -14863,7 +14918,7 @@ impl TypeChecker {
         emitted_ops:mut$std::List[common::Op]
         function_opt:mut$std::Option[common::Function]
     {
-        CallResultUse::Value function_opt emitted_ops op self.check_method_call_with_use
+        CallConsumer::Value function_opt emitted_ops op self.check_method_call_with_use
     }
 
     fn check_method_call_with_use
@@ -14871,7 +14926,7 @@ impl TypeChecker {
         op:mut$common::Op
         emitted_ops:mut$std::List[common::Op]
         function_opt:mut$std::Option[common::Function]
-        result_use:CallResultUse
+        consumer:CallConsumer
     {
         op.value.clone = method_value
         method_value.clone match
@@ -14989,7 +15044,7 @@ impl TypeChecker {
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
         CallStackLayout::ArgumentsOnly bound_effect fn_name.as_str self.add_stack_aware_call
         = method_return_summary
-        result_use role fn_name.as_str StackOperation::Call = operation
+        consumer role fn_name.as_str StackOperation::Call = operation
         binding_conflicts function_opt op.type_hint.clone operation effect
         self.apply_stack_effect
         function_opt method_return_summary self.apply_call_return_summary
@@ -16236,6 +16291,7 @@ impl TypeChecker {
         pending_ops:mut$std::List[common::Op]
         emitted_ops:mut$std::List[common::Op]
         function_opt:mut$std::Option[common::Function]
+        consumer:CallConsumer
     {
         current_op self.reject_open_condition_binding
         if
@@ -16301,11 +16357,10 @@ impl TypeChecker {
             common::OpValue::WhileBreak => current_op self.check_while_block
             common::OpValue::WhileContinue => current_op self.check_while_block
             common::OpValue::TraitMethodRef(_) => function_opt current_op self.check_trait_method_ref
-            common::OpValue::FnCall(_) => function_opt emitted_ops current_op self.check_function_ops
-            common::OpValue::FnExec => function_opt emitted_ops current_op self.check_function_ops
-            common::OpValue::FnExecOwned => function_opt emitted_ops current_op self.check_function_ops
-            common::OpValue::FnPush(_) => function_opt emitted_ops current_op self.check_function_ops
-            common::OpValue::FnReturn => function_opt emitted_ops current_op self.check_function_ops
+            common::OpValue::FnCall(_) | common::OpValue::FnExec | common::OpValue::FnExecOwned |
+            common::OpValue::FnPush(_) | common::OpValue::FnReturn => {
+                consumer function_opt emitted_ops current_op self.check_function_ops
+            }
             common::OpValue::PushInt(_) => current_op self.check_literals
             common::OpValue::PushFloat(_) => current_op self.check_literals
             common::OpValue::Print => function_opt emitted_ops pending_ops current_op self.check_io
@@ -16324,16 +16379,14 @@ impl TypeChecker {
             common::OpValue::StructNew(_) => current_op self.check_struct_new
             common::OpValue::StructLiteral(_) => current_op self.check_struct_literal
             common::OpValue::MethodCall(_) => {
-                # Each source operation drains its own pending operations.
-                # Only field assignment lowers to consecutive method calls.
-                CallResultUse::Value = result_use
+                # Field assignment lowers to consecutive accessor calls.
                 if pending_ops.is_empty ! then
                     pending_ops.length 1 - pending_ops.get.unwrap = next
                     if next.value common::OpValue::MethodCall(_) is then
-                        CallResultUse::FieldReceiver = result_use
+                        CallConsumer::Assignment = consumer
                     fi
                 fi
-                result_use function_opt emitted_ops current_op self.check_method_call_with_use
+                consumer function_opt emitted_ops current_op self.check_method_call_with_use
             }
             common::OpValue::QualifiedMethodCall(_) => function_opt emitted_ops current_op self.check_method_call
             common::OpValue::TraitMethodCall(_) => function_opt emitted_ops current_op self.check_trait_method_call
@@ -16428,6 +16481,7 @@ impl TypeChecker {
         pending_ops:mut$std::List[common::Op]
         emitted:mut$body_builder::Builder
         function_opt:mut$std::Option[common::Function]
+        following:std::Option[$source_body::SourceNode]
     -> std::Option[body_builder::Builder] {
         std::Option[body_builder::Builder]::None = compound
         operation pending_ops.push
@@ -16464,7 +16518,13 @@ impl TypeChecker {
                             .unwrap std::Option::Some = compound
                     fi
                 }
-                std::Option::None => function_opt emitted_ops pending_ops current_op self.run_type_check_op
+                std::Option::None => {
+                    if following std::Option::Some(next) is then
+                        next CallConsumer::Source
+                    else
+                        CallConsumer::Value
+                    fi function_opt emitted_ops pending_ops current_op self.run_type_check_op
+                }
             end
             std::Option[SourceWork]::None = source_work
             facts_before errors_before current_op self.finish_operation = succeeded
@@ -16676,6 +16736,7 @@ impl TypeChecker {
                 guard SourceWork::Arm std::Option::Some = source_work
                 origin guard_end std::List[common::Op]::new pattern common::MatchArm common::OpValue::MatchArm common::Op::from_source = operation
                 body_builder::Builder::new = work
+                std::Option[$source_body::SourceNode]::None
                 function work pending source_work operation self.check_work_operation = checked_guard
                 body_builder::Builder::new checked_guard.unwrap_or = guard_work
                 work.pop_operation = entry
@@ -16789,17 +16850,18 @@ impl TypeChecker {
 
     fn check_source_node
         self:mut$TypeChecker
-        node:source_body::SourceNode
+        nodes:mut$std::List[source_body::SourceNode]
         pending:mut$std::List[common::Op]
         emitted:mut$body_builder::Builder
         function:mut$std::Option[common::Function]
     {
-        node match
+        nodes.pop.unwrap match
             source_body::SourceNode::Rejected(rejection) => {
                 rejection match
                     source_body::SourceRejection { origin: origin message: message } => {
                         origin message common::ErrorKind::UnmatchedBlock self.diagnostics.record_error_string
                         origin.clone common::OpValue::Rejected common::Op::from_source = operation
+                        std::Option[$source_body::SourceNode]::None
                         function emitted pending std::Option[SourceWork]::None operation self.check_work_operation drop
                     }
                 end
@@ -16811,7 +16873,16 @@ impl TypeChecker {
                         function emitted entry_id self.bind_branch_views
                     fi
                 fi
-                function emitted pending std::Option[SourceWork]::None operation self.check_work_operation drop
+                if
+                    nodes.is_empty !
+                    operation.value common::OpValue::MethodCall(_) is
+                    operation.value common::OpValue::FnCall(_) is || &&
+                then
+                    nodes.length 1 - nodes.get
+                else
+                    std::Option[$source_body::SourceNode]::None
+                fi = following
+                following function emitted pending std::Option[SourceWork]::None operation self.check_work_operation drop
             }
             source_body::SourceNode::Conditional(conditional) => function emitted pending conditional self.check_source_conditional
             source_body::SourceNode::Loop(loop) => {
@@ -16852,6 +16923,7 @@ impl TypeChecker {
                     source_body::SourceCompound { origin: origin body: body } => {
                         origin std::List[common::Op]::new common::OpValue::PushArray common::Op::from_source = operation
                         body_builder::Builder::new = work
+                        std::Option[$source_body::SourceNode]::None
                         function work pending body SourceWork::Array std::Option::Some operation self.check_work_operation.unwrap = items
                         items work.pop_operation body_builder::Part::Array emitted.push
                     }
@@ -16862,6 +16934,7 @@ impl TypeChecker {
                     source_body::SourceCompound { origin: origin body: body } => {
                         origin std::List[common::Op]::new common::OpValue::ExprGroup common::Op::from_source = operation
                         body_builder::Builder::new = work
+                        std::Option[$source_body::SourceNode]::None
                         function work pending body SourceWork::Group std::Option::Some operation self.check_work_operation.unwrap = items
                         items work.pop_operation body_builder::Part::Group emitted.push
                     }
@@ -16881,10 +16954,10 @@ impl TypeChecker {
         nodes.reverse
         while nodes.is_empty ! do
             if self.path_continues then
-                function_opt emitted_ops pending_ops nodes.pop.unwrap self.check_source_node
+                function_opt emitted_ops pending_ops nodes self.check_source_node
             else
                 body_builder::Builder::new = unreachable
-                function_opt unreachable pending_ops nodes.pop.unwrap self.check_source_node
+                function_opt unreachable pending_ops nodes self.check_source_node
                 if unreachable.is_empty ! then
                     unreachable body_builder::Part::Unreachable emitted_ops.push
                 fi
@@ -17929,6 +18002,7 @@ impl TypeChecker {
         function:mut$std::Option[common::Function]
     {
         std::List[common::Op]::new = pending
+        std::Option[$source_body::SourceNode]::None
         function emitted pending std::Option[SourceWork]::None operation self.check_work_operation drop
     }
 
