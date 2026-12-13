@@ -111,19 +111,28 @@ enum ReturnCleanupMode derives std::Copy {
     AllOrigins
 }
 
+# A pattern can select a field from a direct borrow, then lend subfields
+# through its binding. A call may return the same storage but loan it whole.
+enum LoanProjection derives std::Eq std::Copy {
+    Whole
+    Direct
+    PatternField
+}
+
 # Storage reached through an exclusive borrow, independent of the loans in
 # its payload. A join can include both known paths and an opaque call result.
 struct BorrowStorage derives std::Clone {
-    places: std::List[Place]
+    places:     std::List[Place]
     # A returned borrow can expose whole inputs without identifying a field.
     # Do not project them or release their old loans (ADR-0108).
-    inputs: std::Option[std::List[Origin]]
-    opaque: bool
+    inputs:     std::Option[std::List[Origin]]
+    opaque:     bool
+    projection: LoanProjection
 }
 
 impl BorrowStorage {
     fn new -> BorrowStorage {
-        true std::Option[std::List[Origin]]::None std::List[Place]::new BorrowStorage
+        LoanProjection::Whole true std::Option[std::List[Origin]]::None std::List[Place]::new BorrowStorage
     }
 
     fn has_targets self:$BorrowStorage -> bool { self.inputs.is_some self.places.is_empty ! || }
@@ -145,6 +154,9 @@ impl BorrowStorage {
     }
 
     fn merge self:mut$BorrowStorage other:$BorrowStorage {
+        if self.projection other.projection != then
+            LoanProjection::Whole = self.projection
+        fi
         self.opaque other.opaque || = self.opaque
         if other.inputs.is_some then
             other.inputs self.inputs.clone merge_origins = self.inputs
@@ -158,7 +170,8 @@ impl BorrowStorage {
 
     fn same_targets self:$BorrowStorage other:$BorrowStorage -> bool {
         if
-            self.opaque other.opaque != self.places.length other.places.length != ||
+            self.projection other.projection != self.opaque other.opaque != ||
+            self.places.length other.places.length != ||
             self.inputs other.inputs origins_equal ! ||
         then
             false return
@@ -3304,6 +3317,49 @@ impl OwnershipChecker {
             .clone live ValueOrigins::from_sources = sources
         store typ value sources self.record_field_sources
         sources
+    }
+
+    # Project only the receiver and its local reborrows. Payload loans have
+    # their own owners. Compare canonical paths but keep each local name.
+    fn project_storage_loans
+        self:$OwnershipChecker
+        storage:$BorrowStorage
+        origins:mut$std::Option[std::List[Origin]]
+        depth:u64
+    {
+        if storage.projection LoanProjection::PatternField is ! then
+            return
+        fi
+        if origins std::Option::Some(sources) is else
+            return
+        fi
+        for source in sources.iter_mut do
+            if source.kind OriginKind::Place is then
+                source.place.clone
+            elif source.kind OriginKind::LocalReborrow(_) is then
+                if self.binding_loans source.is_current_reborrow ! then
+                    continue
+                fi
+                source.place.clone std::Option::Some self.canonical_storage.unwrap
+            else
+                continue
+            fi = receiver
+            for target in storage.places.iter do
+                if receiver.fields.length depth + target.fields.length == target receiver.contains && then
+                    for index in target.fields.length receiver.fields.length std::Range::new do
+                        index target
+                            .fields
+                            .get
+                            .unwrap
+                            .clone source
+                            .place
+                            .fields
+                            .push
+                    done
+                    break
+                fi
+            done
+        done
     }
 
     fn canonical_storage self:$OwnershipChecker storage:$std::Option[Place] -> std::Option[Place] {
@@ -7243,6 +7299,7 @@ impl TypeChecker {
         if value_type.is_exclusive_borrow then
             true projected_place origins self.ownership.add_storage_origins = origins
         fi
+        1 origins receiver_aliases.projected_storage self.ownership.project_storage_loans
         origins = value.origins.live
         if projected_place std::Option::Some(place) is then
             place.clone std::Option::Some = value.place
@@ -10520,6 +10577,11 @@ impl TypeChecker {
                 else
                     source.place self.ownership.canonical_storage BorrowStorage::from_place
                 fi = assigned_storage
+                if
+                    effective_type.is_exclusive_borrow source.capability ValueCapability::Owned is && source.place.is_some &&
+                then
+                    LoanProjection::Direct = assigned_storage.projection
+                fi
             fi
 
             std::Option[u64]::None = local_index
@@ -13967,7 +14029,7 @@ impl TypeChecker {
             fi
             binding_type.capability = capability
             std::Option[Place]::None = pattern_source
-            std::Option[Place]::None = storage
+            BorrowStorage::new = storage
             subject
                 .origins
                 .live
@@ -13997,12 +14059,22 @@ impl TypeChecker {
                         if binding_place self.resolve_projected_members std::Option::Some(members) is then
                             members.pop.unwrap = member
                             if member.typ binding_type.dereference.eq then
-                                binding_place.clone std::Option::Some self.ownership.canonical_storage = storage
+                                binding_place.clone std::Option::Some self.ownership.canonical_storage BorrowStorage::from_place = storage
+                                LoanProjection::PatternField = storage.projection
                             fi
                         fi
                     fi
                     binding_place subject_place origins project_pattern_origins
+                    binding_place.fields.length subject_place.fields.length - = depth
                     binding_type.is_exclusive_borrow binding_place std::Option::Some origins self.ownership.add_storage_origins = origins
+                    if
+                        subject
+                            .origins
+                            .storage
+                            .projection LoanProjection::Whole is !
+                    then
+                        depth origins storage self.ownership.project_storage_loans
+                    fi
                 fi
             fi
             if binding_type.is_exclusive_borrow origins.is_some && then
@@ -14015,7 +14087,7 @@ impl TypeChecker {
             if self.store binding_type does_cleanup_observe_borrow then
                 origins cleanup_origins merge_origins = cleanup_origins
             fi
-            storage BorrowStorage::from_place capability cleanup_origins origins ValueOrigins::from_sources binding_name.as_str self.current_location self.ownership.record_binding_origins
+            storage capability cleanup_origins origins ValueOrigins::from_sources binding_name.as_str self.current_location self.ownership.record_binding_origins
             if pattern_source.is_some then
                 binding_name self
                     .ownership
@@ -14496,6 +14568,11 @@ impl TypeChecker {
                 match_subject.origins.clone = match_origins
                 if match_subject.place std::Option::Some(place) is then
                     place.clone std::Option::Some = match_place
+                elif match_origins.storage.projection LoanProjection::PatternField is then
+                    # A getter through a local alias can lose the local name.
+                    if match_origins.storage.single std::Option::Some(target) is then
+                        target.clone std::Option::Some = match_place
+                    fi
                 fi
                 match_subject self.finish_value_use
                 match_type match_subject resolve_match_subject_type = match_type
@@ -16107,6 +16184,7 @@ impl TypeChecker {
                 true true OriginKind::Place input.clone Origin = dependency
                 if layout dependency effect self.find_call_argument std::Option::Some(argument) is then
                     argument self.ownership.exclusive_storage = result.storage
+                    LoanProjection::Whole = result.storage.projection
                 fi
             elif origins.length effect.return_types.get std::Option::Some(typ) is then
                 if typ.is_exclusive_borrow returned.live std::Option::Some(sources) is && then
