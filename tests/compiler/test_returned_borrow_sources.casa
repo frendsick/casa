@@ -175,7 +175,9 @@ fn test_field_replacement_borrows {
         alias_conflict f"{deep} alias.inner.child = child:mut$Data alias.inner.extra {borrow} = child.pointer".as_str rejects
         "Cannot borrow overlapping places `nest` and `nest.inner.extra`"
         f"{deep} alias.inner.child = child:mut$Data nest.inner.extra {borrow} = child.pointer".as_str rejects
-        f"{deep} next {borrow} = alias.inner.child.pointer alias.inner.child.pointer inspect".as_str accepts
+        f"{deep} next {borrow} = alias.inner.child.pointer first change alias.inner.child.pointer inspect".as_str accepts
+        "Cannot borrow `next` exclusively while it is borrowed"
+        f"{deep} next {borrow} = alias.inner.child.pointer next change alias.inner.child.pointer inspect".as_str rejects
         if borrow "view" == then
             f"{deep} alias.inner.child.pointer = alias.inner.child.pointer alias.inner.child.pointer inspect".as_str accepts
             f"{wrapped} struct Both \{ left:Data right:Data \} first 5 Owner Data next 6 Owner Data Both = both both.left = left:mut$Data both.right = right:mut$Data"
@@ -185,6 +187,89 @@ fn test_field_replacement_borrows {
             f"{children} left.own = right.pointer".as_str rejects
         fi
     done
+}
+
+fn test_replaced_field_sources {
+    "replaced_field_sources" test::test_start
+    "struct Data { pointer:$Owner } struct Wrap { child:Data } struct Holder { data:mut$Data } fn lend data:mut$Data -> mut$Data { data } 1 Owner = first 2 Owner = next 3 Owner = other"
+    = setup
+    "Cannot borrow `first` exclusively while it is borrowed" = old_conflict
+    "Cannot borrow `next` exclusively while it is borrowed" = new_conflict
+    f"{setup} first Data Wrap = wrap" = wrapped
+    for
+        path in [
+            "wrap.child",
+            "wrap = alias:mut$Wrap alias.child",
+            "wrap.child = data:mut$Data data",
+            "wrap = alias:mut$Wrap alias.child = data:mut$Data data",
+            "wrap.child lend = data data",
+            "wrap.child Holder = holder holder.data",
+        ].iter
+    do
+        f"{wrapped} {path} = target:mut$Data next = target.pointer" = stored
+        f"{stored} first change target.pointer inspect".as_str accepts
+        new_conflict f"{stored} next change target.pointer inspect".as_str rejects
+        new_conflict f"{stored} next change wrap.child.pointer inspect".as_str rejects
+        old_conflict f"{wrapped} wrap.child.pointer = saved {path} = target:mut$Data next = target.pointer first change saved inspect".as_str rejects
+    done
+
+    f"{setup} first Data = data" = direct
+    f"{direct} next = data.pointer first drop data.pointer inspect".as_str accepts
+    f"{direct} next = data.pointer other = data.pointer first change next change data.pointer inspect".as_str accepts
+    old_conflict f"{direct} data next = data.pointer = pending first change pending.pointer inspect".as_str rejects
+    new_conflict f"{direct} data next = data.pointer = pending next change pending.pointer inspect".as_str rejects
+    f"{direct} if true then next = data.pointer fi" = conditional
+    old_conflict f"{conditional} first change data.pointer inspect".as_str rejects
+    new_conflict f"{conditional} next change data.pointer inspect".as_str rejects
+    f"{conditional} other = data.pointer first change next change data.pointer inspect".as_str accepts
+
+    f"{setup} struct Pair \{ left:$Owner right:$Owner \} Pair \{ right:first left:first \} = pair next = pair.left" = pair
+    old_conflict f"{pair} first change pair.right inspect".as_str rejects
+    f"{pair} other = pair.right first change pair.left inspect pair.right inspect".as_str accepts
+
+    f"{setup} struct Pair \{ left:$Owner right:$Owner \} first next Pair = pair pair.right = pair.left next change pair.left inspect".as_str accepts
+    f"{setup} if true then first Data else other Data fi = data next = data.pointer first change other change data.pointer inspect".as_str accepts
+    f"{setup} fn pack item:$Owner -> Data \{ item Data \} first pack = data next = data.pointer first change data.pointer inspect".as_str accepts
+    f"{wrapped} wrap = alias:mut$Wrap alias match Wrap \{ child:data \} => \{ next = data.pointer first change data.pointer inspect \} end".as_str accepts
+
+    "enum Maybe { Number(i64) Some($Owner) }" = maybe
+    f"{setup} {maybe} struct Fields \{ left:Maybe right:Maybe \} first Maybe::Some 1 Maybe::Number Fields = fields if false then 1 Maybe::Number next Maybe::Some Fields = fields fi other Maybe::Some = fields.left"
+    = joined
+    old_conflict f"{joined} first change fields.right drop".as_str rejects
+    f"{joined} next change fields.right drop".as_str accepts
+    f"{setup} {maybe} struct Slot \{ value:Maybe \} 1 Maybe::Number Slot = slot first Maybe::Some = slot.value next Maybe::Some = slot.value first change slot.value drop".as_str accepts
+
+    f"{direct} data Holder = holder" = indirect
+    f"{indirect} other Data = other_data other_data = holder.data next = holder.data.pointer first change other change holder.data.pointer inspect".as_str accepts
+    new_conflict f"{indirect} holder = alias:mut$Holder next = alias.data.pointer next change alias.data.pointer inspect".as_str rejects
+    new_conflict f"{indirect} holder next = holder.data.pointer = pending next change pending.data.pointer inspect".as_str rejects
+
+    f"{setup} struct Both \{ left:$Owner right:$Owner \} first next Both" = initial
+    "Loop back-edge changes field loans for `pair`"
+    f"{initial} = pair true = again while again do false = again next first Both = pair done other = pair.left next change pair.right inspect".as_str rejects
+    "Loop back-edge changes stack capability or origins"
+    f"{initial} while false do drop next first Both done = pair other = pair.left next change pair.right inspect".as_str rejects
+    f"{initial} = pair while false do first next Both = pair done other = pair.left next change pair.left inspect".as_str accepts
+
+    f"{direct} other Data = second data Holder = holder if true then second = holder.data fi next = holder.data.pointer" = possible
+    new_conflict f"{possible} next change data.pointer inspect".as_str rejects
+    new_conflict f"{possible} next change second.pointer inspect".as_str rejects
+    old_conflict f"{possible} first change data.pointer inspect".as_str rejects
+
+    f"{direct} struct Outer \{ child:Holder \} other Data = second data Holder = holder if true then second = holder.data fi holder Outer = outer outer = alias:mut$Outer next = alias.child.data.pointer"
+    = nested
+    new_conflict f"{nested} next change second.pointer inspect".as_str rejects
+    new_conflict f"{nested} next change alias.child.data.pointer inspect".as_str rejects
+
+    f"{setup} fn choose left:mut$Data right:mut$Data flag:bool -> mut$Data \{ if flag then right = left:mut$Data fi left \} first Data = left other Data = right true right left choose = selected next = selected.pointer" = uncertain
+    old_conflict f"{uncertain} first change left.pointer inspect".as_str rejects
+    new_conflict f"{uncertain} next change right.pointer inspect".as_str rejects
+
+    f"{setup} impl Data \{ fn drop self:mut$Data \{ self.pointer inspect \} \} struct Log \{ entry:Data label:$Owner \} other first Data Log = log" = cleanup
+    f"{cleanup} next = log.entry.pointer first change other change".as_str accepts
+    new_conflict f"{cleanup} next = log.entry.pointer next change".as_str rejects
+    f"{cleanup} next Data = log.entry first change".as_str accepts
+    old_conflict f"{cleanup} first Data = saved next Data = log.entry first change".as_str rejects
 }
 
 fn test_projected_shared_reborrows {
@@ -608,6 +693,7 @@ pub fn run_tests {
     test_returned_shared_reborrows
     test_captured_shared_reborrows
     test_field_replacement_borrows
+    test_replaced_field_sources
     test_projected_shared_reborrows
     test_exclusive_pattern_loans
     test_pattern_shared_reborrows
