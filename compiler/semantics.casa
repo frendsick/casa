@@ -137,6 +137,8 @@ impl BorrowStorage {
 
     fn has_targets self:$BorrowStorage -> bool { self.inputs.is_some self.places.is_empty ! || }
 
+    fn has_all_targets self:$BorrowStorage -> bool { self.opaque ! self.inputs.is_some || }
+
     fn from_place place:std::Option[Place] -> BorrowStorage {
         BorrowStorage::new = storage
         if place std::Option::Some(target) is then
@@ -229,6 +231,7 @@ struct FieldOrigins derives std::Clone {
 enum FieldWrite derives std::Copy {
     Definite
     Conditional
+    Call
 }
 
 enum FieldTarget {
@@ -300,6 +303,11 @@ impl ValueOrigins {
                     replacement.clone = field.sources
                 else
                     replacement field.sources.merge
+                    # A call may have replaced a stored alias. Its summary
+                    # gives possible loans but no definite storage path.
+                    if write FieldWrite::Call is then
+                        BorrowStorage::new = field.sources.storage
+                    fi
                 fi
             elif
                 field
@@ -588,6 +596,10 @@ impl Place {
 
     fn overlaps self:$Place other:$Place -> bool { other self.contains self other.contains || }
 
+    fn is_sibling self:$Place other:$Place -> bool {
+        self.binding other.binding == other self.overlaps ! &&
+    }
+
     fn is_in self:$Place places:$std::List[Place] -> bool {
         for place in places.iter do
             if place self.eq then
@@ -650,6 +662,8 @@ fn same_optional_place place:$std::Option[Place] other:$std::Option[Place] -> bo
 
 enum OriginKind derives std::Eq std::Hashable std::Copy {
     Place
+    # A mutation through a specific field of a borrowed input.
+    InputField
     # Identify the exclusive alias by its assignment, even after it is rebound.
     LocalReborrow(i64)
     InputOrigins
@@ -2495,7 +2509,7 @@ impl BorrowOperand {
     # Look for a distinct field of the same owner among the stored sources.
     fn borrows_sibling self:$BorrowOperand place:$Place -> bool {
         for source in self.get_borrow_places.iter do
-            if place.binding source.binding == source place.overlaps ! && then
+            if source place.is_sibling then
                 true return
             fi
         done
@@ -2506,7 +2520,7 @@ impl BorrowOperand {
                 .live std::Option::Some(origins) is
         then
             for origin in origins.iter do
-                if place.binding origin.place.binding == origin.place place.overlaps ! && then
+                if origin.place place.is_sibling then
                     true return
                 fi
             done
@@ -3380,6 +3394,81 @@ impl OwnershipChecker {
             fi
         fi
         storage.clone
+    }
+
+    # Resolve a stored projection against every assignment that reaches
+    # the alias. A whole-input loan alone does not identify a sibling.
+    fn find_stored_sibling
+        self:$OwnershipChecker
+        target:$Place
+        source:$Origin
+    -> std::Option[Place] {
+        if source.kind OriginKind::LocalReborrow(_) is then
+            if self.binding_loans source.is_current_reborrow ! then
+                std::Option[Place]::None return
+            fi
+            source.place.binding self
+                .binding_loans
+                .get
+                .unwrap
+                .origins
+                .storage
+                .clone = storage
+            for
+                field in source
+                    .place
+                    .fields
+                    .iter
+            do
+                field.as_str storage.project
+            done
+            for candidate in storage.places.iter do
+                if candidate target.is_sibling then
+                    candidate.clone std::Option::Some return
+                fi
+            done
+        elif source.kind OriginKind::Place is ! then
+            std::Option[Place]::None return
+        fi
+        if source.place target.is_sibling then
+            source.place.clone std::Option::Some return
+        fi
+        std::Option[Place]::None
+    }
+
+    fn resolve_field_destinations
+        self:$OwnershipChecker
+        path:$Place
+        argument:$TypedValue
+    -> bool std::Option[std::List[Origin]] {
+        argument self.exclusive_storage = storage
+        for field in path.fields.iter do
+            field.as_str storage.project
+        done
+        storage.inputs.clone = destinations
+        for place in storage.places.iter do
+            true true OriginKind::InputField place.clone Origin destinations append_origin = destinations
+        done
+        # Opaque results keep their complete inputs. Check the projected
+        # access through the alias without narrowing those loans (ADR-0108).
+        if storage.inputs.is_some argument.origins.live std::Option::Some(loans) is && then
+            for alias in loans.iter do
+                if
+                    alias.kind OriginKind::LocalReborrow(_) is alias
+                        .place
+                        .fields
+                        .is_empty ! &&
+                then
+                    alias.clone = access
+                    path.fields.clone access
+                        .place
+                        .fields
+                        .append
+                    access destinations append_origin = destinations
+                fi
+            done
+        fi
+        storage.has_all_targets destinations
     }
 
     # A borrowed local aliases its sources. Its own binding is not new storage.
@@ -8178,7 +8267,8 @@ impl TypeChecker {
             return
         fi
         if
-            destination.kind OriginKind::Place is ! destination.kind OriginKind::CallableCaptures is ! &&
+            destination.kind OriginKind::Place is ! destination.kind OriginKind::InputField is ! &&
+            destination.kind OriginKind::CallableCaptures is ! &&
         then
             if payload_type.has_unresolved_type_var payload_type.is_unknown_placeholder || ! then
                 if self.store payload_type.has_mutable_payload ! then
@@ -8400,9 +8490,53 @@ impl TypeChecker {
             .ownership
             .binding_loans
             .length = remaining
-        if function_opt origins remaining storage self.store_fields ! then
+        if storage.single.is_some then FieldWrite::Definite else FieldWrite::Conditional fi = write
+        if function_opt origins write remaining storage self.store_fields ! then
             function_opt origins receiver self.retain_mutable_argument_origins
         fi
+    }
+
+    # Disjoint call arguments can still create an internal borrow when
+    # a helper leaves its source in another field of the same owner.
+    fn check_stored_call_borrow self:mut$TypeChecker target:$Place origins:$ValueOrigins {
+        if target.fields.is_empty then
+            return
+        fi
+        origins.cleanup origins.live.clone merge_origins = retained
+        if retained std::Option::Some(sources) is else
+            return
+        fi
+        for source in sources.iter do
+            if source target self.ownership.find_stored_sibling std::Option::Some(place) is then
+                # A path through an unresolved borrowed field is a write
+                # outside this holder. Its caller supplies the actual owner.
+                if target self.resolve_projected_members std::Option::Some(members) is then
+                    members.pop drop
+                    for member in members.iter do
+                        if member.typ.is_borrow then
+                            return
+                        fi
+                    done
+                fi
+                # Report one conflict even when several targets overlap.
+                for
+                    entry in self
+                        .diagnostics
+                        .entries
+                        .iter
+                do
+                    if entry error::Diagnostic::Error(previous) is then
+                        if self.current_location previous.location.matches then
+                            return
+                        fi
+                    fi
+                done
+                source.exclusive place target.binding.as_str Place::new BorrowConflict = conflict
+                self.current_location "call" self.scope conflict.format common::ErrorKind::InvalidVariable
+                self.diagnostics.record_error_string
+                return
+            fi
+        done
     }
 
     # Each candidate retains a conditional write. Only a single, fully
@@ -8411,19 +8545,44 @@ impl TypeChecker {
         self:mut$TypeChecker
         storage:$BorrowStorage
         remaining:u64
+        write:FieldWrite
         origins:$ValueOrigins
         function_opt:mut$std::Option[common::Function]
     -> bool {
-        if storage.single.is_some then FieldWrite::Definite else FieldWrite::Conditional fi = write
         if storage.inputs std::Option::Some(inputs) is then
             for input in inputs.iter do
+                if write FieldWrite::Call is then
+                    origins input.place self.check_stored_call_borrow
+                fi
                 function_opt origins input self.retain_stored_origins
             done
         fi
-        storage.opaque ! storage.inputs.is_some || = resolved
+        storage.has_all_targets = resolved
         for place in storage.places.iter do
             std::List[Place]::new = path
             path place.clone self.resolve_field = target
+            if target FieldTarget::Follow(_) is ! then
+                path.length 1 - path.get.unwrap = owner
+                if write FieldWrite::Call is then
+                    origins owner self.check_stored_call_borrow
+                fi
+                # Preserve the path through a borrowed input until the caller
+                # can resolve its fields, including any stored aliases.
+                owner.binding.as_str = name
+                if
+                    function_opt name is_function_parameter
+                    name self.scope.lookup std::Option::Some(typ) is &&
+                then
+                    if typ.is_exclusive_borrow then
+                        true true OriginKind::InputField path.pop.unwrap Origin = destination
+                        function_opt origins destination self.retain_stored_origins
+                        if path.is_empty ! then
+                            FieldWrite::Conditional origins.clone path self.update_stored_field
+                        fi
+                        continue
+                    fi
+                fi
+            fi
             if target FieldTarget::Known(_ _) is then
                 if function_opt path self.local_field_path then
                     write origins.clone path self.update_stored_field
@@ -8432,7 +8591,8 @@ impl TypeChecker {
             elif target FieldTarget::Follow(targets) is then
                 # Every hop consumes one holder, including across nested joins.
                 if path.length remaining < then
-                    if function_opt origins remaining path.length - targets self.store_fields then
+                    if write FieldWrite::Call is then FieldWrite::Call else FieldWrite::Conditional fi = nested
+                    if function_opt origins nested remaining path.length - targets self.store_fields then
                         FieldWrite::Conditional origins.clone path self.update_stored_field
                         continue
                     fi
@@ -8440,15 +8600,24 @@ impl TypeChecker {
             elif target FieldTarget::Possible(std::Option::Some(destinations)) is then
                 for destination in destinations.iter do
                     if destination.exclusive then
+                        if write FieldWrite::Call is then
+                            origins destination.place self.check_stored_call_borrow
+                        fi
                         function_opt origins destination self.retain_stored_origins
                     fi
                 done
             fi
             # Only the outermost receiver has an argument fallback.
-            if remaining self
-                .ownership
-                .binding_loans
-                .length == then 1 else 0 fi = start: u64
+            if
+                remaining self
+                    .ownership
+                    .binding_loans
+                    .length == write FieldWrite::Call is ! &&
+            then
+                1
+            else
+                0
+            fi = start: u64
             for index in path.length start std::Range::new do
                 true true OriginKind::Place index path
                     .get
@@ -16197,6 +16366,7 @@ impl TypeChecker {
     fn collect_return_storage
         self:$TypeChecker
         storage:$BorrowStorage
+        typ:$common::Type
         inputs:std::Option[std::List[Origin]]
         remaining:u64
     -> std::Option[std::List[Origin]] {
@@ -16211,15 +16381,55 @@ impl TypeChecker {
             for holder in holders.iter do
                 true holder inputs add_origin = inputs
             done
-            if holders.length remaining >= then
-                continue
-            fi
             target match
                 FieldTarget::Known(_ next) | FieldTarget::Follow(next) => {
-                    remaining holders.length - inputs next self.collect_return_storage = inputs
+                    if holders.length remaining < then
+                        remaining holders.length - inputs typ next self.collect_return_storage = inputs
+                    fi
                 }
-                FieldTarget::Possible(_) => {}
+                FieldTarget::Possible(loans) => {
+                    inputs loans typ self.collect_returned_payload_storage = inputs
+                }
             end
+        done
+        inputs
+    }
+
+    # A returned exclusive field can reach an owner outside its holder.
+    # An opaque return does not say which compatible field it selected.
+    fn collect_returned_payload_storage
+        self:$TypeChecker
+        typ:$common::Type
+        sources:$std::Option[std::List[Origin]]
+        inputs:std::Option[std::List[Origin]]
+    -> std::Option[std::List[Origin]] {
+        if sources std::Option::Some(loans) is else
+            inputs return
+        fi
+        typ.dereference = target
+        self.store target.has_mutable_payload = holder
+        for loan in loans.iter do
+            if loan.kind OriginKind::Place is loan.exclusive && else
+                continue
+            fi
+            loan.place = place: $Place
+            if place.fields.is_empty then
+                if place.binding.as_str self.scope.lookup std::Option::Some(binding) is else
+                    continue
+                fi
+                binding
+            elif place self.resolve_projected_members std::Option::Some(members) is then
+                members.pop.unwrap = member
+                member.typ.clone
+            else
+                continue
+            fi = payload
+            if
+                payload.dereference target.eq payload.has_unresolved_type_var || target.has_unresolved_type_var ||
+                holder self.store payload.dereference can_store_borrow && ||
+            then
+                true place inputs add_origin = inputs
+            fi
         done
         inputs
     }
@@ -16246,15 +16456,28 @@ impl TypeChecker {
                 if typ.is_exclusive_borrow returned.live std::Option::Some(sources) is && then
                     std::Option[std::List[Origin]]::None = inputs
                     for source in sources.iter do
-                        if source.kind OriginKind::Place is source.exclusive && else
+                        if source.exclusive ! then
                             continue
                         fi
-                        if layout source effect self.find_call_argument std::Option::Some(argument) is then
+                        if layout source effect self.find_call_argument std::Option::Some(argument) is else
+                            continue
+                        fi
+                        if source.kind OriginKind::Place is then
                             argument self.ownership.exclusive_storage = storage
                             self
                                 .ownership
                                 .binding_loans
-                                .length inputs storage self.collect_return_storage = inputs
+                                .length inputs typ storage self.collect_return_storage = inputs
+                        elif
+                            source.kind OriginKind::InputPayload is source.kind OriginKind::InputOrigins is ||
+                            source.mutable_payload &&
+                        then
+                            if
+                                argument.type_value.dereference typ.dereference.eq !
+                                self.store typ.dereference.has_mutable_payload ||
+                            then
+                                inputs argument.origins.live typ self.collect_returned_payload_storage = inputs
+                            fi
                         fi
                     done
                     inputs = result.storage.inputs
@@ -16285,7 +16508,23 @@ impl TypeChecker {
         function_opt:mut$std::Option[common::Function]
     {
         for mutation in mutations.iter do
-            function_opt mutation.second mutation.first self.retain_stored_origins
+            if mutation.first.kind OriginKind::InputField is then
+                mutation
+                    .first
+                    .place
+                    .clone std::Option::Some BorrowStorage::from_place = storage
+                function_opt mutation.second FieldWrite::Call self
+                    .ownership
+                    .binding_loans
+                    .length storage self.store_fields drop
+            else
+                if
+                    mutation.first.kind OriginKind::Place is mutation.first.kind OriginKind::LocalReborrow(_) is ||
+                then
+                    mutation.second mutation.first.place self.check_stored_call_borrow
+                fi
+                function_opt mutation.second mutation.first self.retain_stored_origins
+            fi
         done
     }
 
@@ -19314,7 +19553,7 @@ impl TypeChecker {
         fi
         layout mutation_origin effect self.find_call_argument = destination_argument
         std::Option[std::List[Origin]]::None = destinations
-        false = deferred_captures
+        false = resolved
         if destination_argument std::Option::Some(argument) is then
             argument.type_value.dereference = payload_type
             if
@@ -19322,7 +19561,10 @@ impl TypeChecker {
             then
                 return
             fi
-            if
+            if mutation_origin.kind OriginKind::InputField is then
+                argument mutation_origin.place self.ownership.resolve_field_destinations
+                = destinations = resolved
+            elif
                 mutation_origin.kind OriginKind::Place is argument.capability ValueCapability::Exclusive is &&
             then
                 if argument.place self.ownership.canonical_storage std::Option::Some(place) is then
@@ -19336,10 +19578,10 @@ impl TypeChecker {
                     return
                 fi
                 destinations self.contextual_parameters argument.append_callable_capture_destinations
-                = destinations = deferred_captures
+                = destinations = resolved
             fi
         fi
-        if deferred_captures ! then
+        if resolved ! then
             mutation_origin.clone = dependency
             if dependency.kind OriginKind::CallableCaptures is then
                 OriginKind::InputPayload = dependency.kind
