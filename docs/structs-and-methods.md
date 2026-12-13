@@ -155,14 +155,12 @@ person.clone
 See [Traits](traits.md) for generic structs, generic `impl` blocks, and trait
 implementations.
 
-A struct or enum can contain a borrow, including through a generic field. The
-aggregate keeps the borrowed owner loaned until the aggregate's last use. A
-function that returns such an aggregate preserves the same origin. Explicit or
-compiler-called destruction counts as a use when custom cleanup on the
-aggregate or one of its owned fields can observe the borrow. Cleanup that
-cannot observe a borrow does not extend its loan. Moving the aggregate, including
-through a generic function or into a moving closure, transfers its cleanup
-responsibility and preserves the loan.
+A struct or enum can contain a borrow, including through a generic field.
+The source stays borrowed while the aggregate can use the stored value.
+Returning the aggregate preserves the same origin. Destruction counts as a
+use if custom cleanup on the aggregate or one of its owned fields can
+observe the borrow. Moving the aggregate through a generic function or into
+a moving closure transfers cleanup responsibility and preserves the loan.
 
 Generic calls preserve borrowed type arguments and their source owners. For
 example, passing a `$str` to `wrap[T] item:T -> Slot[T]` produces `Slot[$str]`.
@@ -174,9 +172,43 @@ A local exclusive alias preserves the same dependency. Values already on the
 stack that still access the container also retain newly stored sources when
 they move or return. Independent `Copy` values keep their original sources.
 A function cannot store a borrow of its local owner into a caller's container.
-Replacing an element does not prove that all previous loans have ended. The
-checker keeps the union of stored sources for the container's remaining uses
-and any cleanup that can observe them.
+
+### Replacing a stored borrow
+
+A screen shows one team’s score at a time. When it switches to the away
+team, the program can reset the home score.
+
+```casa
+struct Score { points:i64 }
+struct Screen { score:$Score }
+
+5 Score = home
+8 Score = away
+home Screen = display
+away = display.score
+0 = home.points
+display.score.points print
+```
+
+This prints `8`. The assignment to `display.score` replaces its shared borrow
+of `home` with a borrow of `away`. Resetting `away.points` before the print
+would conflict with that borrow.
+
+An exclusive alias works the same way. You can replace
+`away = display.score` with these two lines.
+
+```casa
+display = panel:mut$Screen
+away = panel.score
+```
+
+The old borrow ends after cleanup of the replaced value. A saved copy,
+another field, or a second screen that still uses `home` keeps its own borrow.
+
+If the switch is conditional, the screen might still show `home` after the
+branches join. The compiler then protects both scores. It also keeps all
+possible sources when it cannot identify which field or collection element
+a write replaces.
 
 ## Copy and Clone
 

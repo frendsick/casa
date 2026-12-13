@@ -54,6 +54,20 @@ when their representation hides the stored value, including `Shared[T]`.
 Stores cannot let local-owner loans escape through a destination that outlives
 the call.
 
+A definite assignment to one known struct field replaces that field's
+borrow sources after cleanup of the old value. This applies both to direct
+access and to an exclusive alias that identifies the same field. Keeping the
+old source would prevent the caller from reusing an owner the field can no
+longer reach. Removing it from the entire struct could invalidate a sibling
+that still borrows the same owner.
+
+Each field, saved value, and cleanup retains the sources it can observe.
+At a join, each field keeps the possible sources from every continuing path.
+A write with several possible targets adds the new sources to each candidate.
+It cannot prove which previous borrow ended. Calls that return a complete
+exclusive input unchanged can preserve its storage identity. A call summary
+that only identifies possible inputs still keeps their combined sources.
+
 A callable cannot retain invocation-input loans in its captures. Explicit
 mutable arguments can retain them because the call exposes those destinations.
 Capture writes from an unknown callable use its captured sources. Inferred
