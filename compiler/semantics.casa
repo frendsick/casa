@@ -1354,21 +1354,58 @@ fn add_binding_source_origins
     origins
 }
 
+# Track the local access separately from the owners that outlive the binding.
+fn add_local_reborrow
+    origins:std::Option[std::List[Origin]]
+    name:$str
+    binding_id:i64
+-> std::Option[std::List[Origin]] {
+    false true binding_id OriginKind::LocalReborrow name Place::new Origin = alias
+    alias origins append_origin
+}
+
+struct PatternSubject {
+    typ:     $common::Type
+    place:   $std::Option[Place]
+    origins: $ValueOrigins
+}
+
 # The place a pattern binding refers to: a named struct field or the subject itself.
 fn get_pattern_binding_place
     pattern_value:$common::PatternValue
     subject_place:$Place
     binding_name:$str
 -> Place {
-    subject_place.clone = binding_place
     if pattern_value common::PatternValue::Struct(struct_pattern) is then
         for pair in struct_pattern.bindings.iter do
             if binding_name pair.second pattern::binding_names common::string_list_contains then
-                pair.first.as_str subject_place.project = binding_place
+                binding_name pair.first.as_str subject_place.project pair.second get_pattern_binding_place return
             fi
         done
     fi
-    binding_place
+    subject_place.clone
+}
+
+# Narrow only the subject's own loan. Stored loans still refer to the
+# owners borrowed by the payload.
+fn project_pattern_origins
+    origins:mut$std::Option[std::List[Origin]]
+    subject_place:$Place
+    binding_place:$Place
+{
+    if subject_place binding_place.eq then
+        return
+    fi
+    if origins std::Option::Some(sources) is then
+        for source in sources.iter_mut do
+            if
+                source.kind OriginKind::Place is source.kind OriginKind::LocalReborrow(_) is ||
+                subject_place source.place.eq &&
+            then
+                binding_place.clone = source.place
+            fi
+        done
+    fi
 }
 
 pub fn contains_literal literals:$std::List[LiteralRef] candidate:$LiteralRef -> bool {
@@ -1795,11 +1832,13 @@ impl TypedStack {
 
 # Branch contexts — one specialized struct per branch kind (if / while / match).
 struct BindingLoans derives std::Clone {
-    capability: ValueCapability
-    origins:    ValueOrigins
-    location:   std::Option[common::Location]
+    capability:     ValueCapability
+    origins:        ValueOrigins
+    location:       std::Option[common::Location]
     # Exact access storage for a borrowed alias, separate from its payload loans.
-    storage:    std::Option[Place]
+    storage:        std::Option[Place]
+    # A pattern can introduce a new name for a place already on loan.
+    pattern_source: std::Option[Place]
 }
 
 impl BindingLoans {
@@ -1838,6 +1877,9 @@ impl BindingLoans {
     }
 
     fn merge self:mut$BindingLoans other:$BindingLoans {
+        if self.pattern_source.is_none then
+            other.pattern_source.clone = self.pattern_source
+        fi
         if self.storage other.storage same_optional_place ! then
             std::Option[Place]::None = self.storage
         fi
@@ -2417,23 +2459,60 @@ impl OwnershipChecker {
         exclusive place value self.find_value_origin_conflict
     }
 
+    # Resolve accesses through a pattern at the use. An earlier loan can
+    # expire between the pattern and the use of its binding.
+    fn overlaps_pattern_source
+        self:$OwnershipChecker
+        place:$Place
+        loan:$Place
+        holder:$std::Option[$std::String]
+    -> bool {
+        if place.binding self.binding_loans.get std::Option::Some(binding) is else
+            false return
+        fi
+        if binding.pattern_source std::Option::Some(source) is else
+            false return
+        fi
+        # The subject itself is lending the place to this binding.
+        if holder std::Option::Some(name) is then
+            if name source.binding == then
+                false return
+            fi
+        fi
+        # Each successive pattern binds a fresh name.
+        source.clone = projected
+        for field in place.fields.iter do
+            field.clone projected.fields.push
+        done
+        if loan projected.overlaps then
+            true return
+        fi
+        holder loan projected self.overlaps_pattern_source
+    }
+
     fn find_conflicting_origin
         self:$OwnershipChecker
         origins:$std::Option[std::List[Origin]]
         place:$Place
         exclusive:bool
+        holder:$std::Option[$std::String]
     -> std::Option[$Origin] {
         if origins std::Option::Some(items) is else
             std::Option::None return
         fi
         for origin in items.iter do
-            if origin.exclusive exclusive || ! place origin.place.overlaps ! || then
+            if origin.exclusive exclusive || ! then
                 continue
+            fi
+            if place origin.place.overlaps ! then
+                if holder origin.place place self.overlaps_pattern_source ! then
+                    continue
+                fi
             fi
             if origin.kind OriginKind::Place is then
                 # A reassigned parameter can now alias different storage.
                 # Its original input loan still belongs to the old value.
-                if place self.is_storage_alias ! then
+                if origin.place self.is_storage_alias ! then
                     origin std::Option::Some return
                 fi
             fi
@@ -2467,7 +2546,7 @@ impl OwnershipChecker {
                 fi
             done
             if
-                first.typ.is_exclusive_borrow place second
+                std::Option[$std::String]::None first.typ.is_exclusive_borrow place second
                     .value
                     .origins
                     .live self.find_conflicting_origin std::Option::Some(origin) is
@@ -2481,7 +2560,7 @@ impl OwnershipChecker {
         done
         for place in second_places.iter do
             if
-                second.typ.is_exclusive_borrow place first
+                std::Option[$std::String]::None second.typ.is_exclusive_borrow place first
                     .value
                     .origins
                     .live self.find_conflicting_origin std::Option::Some(origin) is
@@ -2523,7 +2602,9 @@ impl OwnershipChecker {
         place:$Place
         exclusive:bool
     -> std::Option[LoanConflict] {
-        if exclusive place value.origins.live self.find_conflicting_origin std::Option::Some(origin) is then
+        if
+            std::Option[$std::String]::None exclusive place value.origins.live self.find_conflicting_origin std::Option::Some(origin) is
+        then
             origin.clone std::Option::Some value self.make_stacked_loan_conflict std::Option::Some return
         fi
         std::Option[LoanConflict]::None
@@ -2602,7 +2683,7 @@ impl OwnershipChecker {
             if origins.live.is_some then
                 current_location.clone std::Option::Some = location
             fi
-            storage.clone location origins capability copy BindingLoans
+            std::Option[Place]::None storage.clone location origins capability copy BindingLoans
             name.to_str self.binding_loans.set
         elif name self.binding_loans.has_str then
             name self.binding_loans.delete_str
@@ -2654,7 +2735,9 @@ impl OwnershipChecker {
                     .origins
                     .cleanup
             fi = loop_origins: $std::Option[std::List[Origin]]
-            if exclusive place loop_origins self.find_conflicting_origin.is_some then
+            if
+                pair.first std::Option::Some exclusive place loop_origins self.find_conflicting_origin.is_some
+            then
                 common::empty_location = loan_origin
                 if pair.second.location std::Option::Some(location) is then
                     location.clone = loan_origin
@@ -4446,44 +4529,6 @@ impl TypeChecker {
         if_ctx BranchFrame::BranchIf self.branched_stacks.push
     }
 
-    fn record_enum_pattern_origins
-        self:mut$TypeChecker
-        variant:$common::EnumVariant
-        subject:$TypedValue
-        function_opt:mut$std::Option[common::Function]
-    {
-        variant.clone common::PatternValue::EnumVariant = pattern_value
-        for name in pattern_value pattern::binding_names.iter do
-            name.as_str self.scope.lookup match
-                std::Option::Some(typ) => typ.clone
-                std::Option::None => continue
-            end = typ
-            if
-                self.store typ get_borrow_shape 0 == typ.has_unresolved_type_var ! && function_opt typ self.type_is_duplicable &&
-            then
-                continue
-            fi
-            subject
-                .origins
-                .live
-                .clone = origins
-            function_opt subject.type_value name.as_str pattern_value self.pattern_copies_payload = copied
-            if copied then
-                subject.place self.ownership.canonical_storage subject.origins.live std::Option[std::List[Origin]]::None merge_contained_origins = origins
-            elif subject.capability ValueCapability::Owned is ! then
-                subject.capability ValueCapability::Exclusive is subject.place origins self.ownership.add_storage_origins = origins
-            fi
-            subject
-                .origins
-                .cleanup
-                .clone = cleanup_origins
-            if self.store typ does_cleanup_observe_borrow then
-                origins cleanup_origins merge_origins = cleanup_origins
-            fi
-            std::Option[Place]::None typ.capability ValueOrigins { live: origins cleanup: cleanup_origins } name.as_str self.current_location self.ownership.record_binding_origins
-        done
-    }
-
     fn find_conflicting_loan_except
         self:$TypeChecker
         place:$Place
@@ -4542,7 +4587,7 @@ impl TypeChecker {
                 continue
             fi = active_origins: $std::Option[std::List[Origin]]
             if
-                exclusive place active_origins self
+                binding_name std::Option::Some exclusive place active_origins self
                     .ownership
                     .find_conflicting_origin
                     .is_some
@@ -8914,8 +8959,7 @@ impl TypeChecker {
         is_parameter_initialization function_opt typ name self.assignment_origins = live
         if is_parameter_initialization ! typ.is_exclusive_borrow && then
             if name self.scope.is_temporary ! live.is_some && then
-                false true assignment_id OriginKind::LocalReborrow name Place::new Origin = alias
-                alias live append_origin = live
+                assignment_id name live add_local_reborrow = live
             fi
         fi
         ValueOrigins {
@@ -12912,52 +12956,75 @@ impl TypeChecker {
         done
     }
 
-    fn record_match_pattern_origins
+    fn record_pattern_origins
         self:mut$TypeChecker
-        op:mut$common::Op
-        match_ctx:$MatchContext
+        binding_id:i64
+        pattern_value:$common::PatternValue
+        subject:$PatternSubject
         function_opt:mut$std::Option[common::Function]
     {
-        for binding_name in op pattern::pattern_bindings.iter do
+        pattern_value pattern::binding_names = names
+        for binding_name in names.iter do
             if binding_name.as_str self.scope.lookup std::Option::Some(binding_type) is else
                 continue
             fi
             if
-                self.store binding_type.has_borrow
-                binding_type.has_unresolved_type_var ||
-                self.store binding_type get_borrow_shape CAPTURED_BORROW_SHAPE & 0 != ||
-                match_ctx.match_type.is_borrow
-                function_opt binding_type self.type_is_duplicable ! && ||
-                !
+                self.store binding_type get_borrow_shape 0 ==
+                binding_type.has_unresolved_type_var ! &&
+                subject.typ.is_borrow ! function_opt binding_type self.type_is_duplicable || &&
             then
                 continue
             fi
-            match_ctx
-                .match_origins
+            binding_type.capability = capability
+            std::Option[Place]::None = pattern_source
+            subject
+                .origins
                 .live
                 .clone = origins
-            op common::pattern_value_of = pattern_value
-            function_opt match_ctx.match_type binding_name.as_str pattern_value self.pattern_copies_payload = copied
+            function_opt subject.typ binding_name.as_str pattern_value self.pattern_copies_payload = copied
             if copied then
-                match_ctx.match_place self.ownership.canonical_storage match_ctx.match_origins.live std::Option[std::List[Origin]]::None merge_contained_origins = origins
-            elif match_ctx.match_type.is_borrow then
-                if match_ctx.match_place std::Option::Some(subject_place) is then
+                subject.place self.ownership.canonical_storage subject.origins.live std::Option[std::List[Origin]]::None merge_contained_origins = origins
+            elif subject.typ.is_borrow then
+                subject.typ.capability = capability
+                if subject.place std::Option::Some(subject_place) is then
                     binding_name.as_str subject_place pattern_value get_pattern_binding_place = binding_place
+                    if
+                        binding_type.is_exclusive_borrow binding_name.as_str self.ownership.binding_is_live &&
+                        subject_place.binding.as_str names common::string_list_contains ! &&
+                    then
+                        if
+                            std::Option[u64]::None names LoanAccess::Exclusive self
+                                .stack
+                                .values
+                                .length
+                            binding_place self.find_conflicting_loan_except.is_some
+                        then
+                            binding_place.clone std::Option::Some = pattern_source
+                        fi
+                    fi
+                    binding_place subject_place origins project_pattern_origins
                     binding_type.is_exclusive_borrow binding_place std::Option::Some origins self.ownership.add_storage_origins = origins
                 fi
             fi
-            match_ctx
-                .match_origins
+            if binding_type.is_exclusive_borrow origins.is_some && then
+                binding_id binding_name.as_str origins add_local_reborrow = origins
+            fi
+            subject
+                .origins
                 .cleanup
                 .clone = cleanup_origins
             if self.store binding_type does_cleanup_observe_borrow then
                 origins cleanup_origins merge_origins = cleanup_origins
             fi
-            binding_type.capability = capability
-            if match_ctx.match_type.is_borrow copied ! && then
-                match_ctx.match_type.capability = capability
-            fi
             std::Option[Place]::None capability ValueOrigins { live: origins cleanup: cleanup_origins } binding_name.as_str self.current_location self.ownership.record_binding_origins
+            if pattern_source.is_some then
+                binding_name self
+                    .ownership
+                    .binding_loans
+                    .get_mut
+                    .unwrap = binding
+                pattern_source = binding.pattern_source
+            fi
         done
     }
 
@@ -13181,7 +13248,8 @@ impl TypeChecker {
             done
 
             match_subject_type op function_opt self.register_pattern_bindings
-            function_opt match_ctx op self.record_match_pattern_origins
+            match_ctx.match_origins match_ctx.match_place match_ctx.match_type PatternSubject = subject
+            function_opt subject op common::pattern_value_of op.id self.record_pattern_origins
             match_subject_type.clone std::Option::Some op common::Op::set_type_hint
             for binding_var in op pattern::pattern_bindings.iter do
                 if binding_var.as_str self.scope.lookup std::Option::Some(binding_type) is then
@@ -13292,7 +13360,8 @@ impl TypeChecker {
                     fi
                 fi
             done
-            function_opt subject variant self.record_enum_pattern_origins
+            subject.origins subject.place pattern_subject_type PatternSubject = pattern_subject
+            function_opt pattern_subject pattern_value op.id self.record_pattern_origins
             if moves_payload then
                 if subject.binding std::Option::Some(subject_name) is then
                     if
