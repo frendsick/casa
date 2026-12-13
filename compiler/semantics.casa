@@ -1275,6 +1275,7 @@ fn have_same_pattern_bindings
 struct ReceiverAliases {
     places:      std::List[Place]
     direct_read: bool
+    storage:     std::List[Place]
 }
 
 # A copied field keeps only its payload loans. A borrowed field also keeps
@@ -2084,6 +2085,29 @@ impl BorrowOperand {
             std::List[Place]::new
         fi
     }
+
+    # The holder also carries the loan used to access its borrowed field.
+    # Look for a distinct field of the same owner among the stored sources.
+    fn borrows_sibling self:$BorrowOperand place:$Place -> bool {
+        for source in self.get_borrow_places.iter do
+            if place.binding source.binding == source place.overlaps ! && then
+                true return
+            fi
+        done
+        if
+            self
+                .value
+                .origins
+                .live std::Option::Some(origins) is
+        then
+            for origin in origins.iter do
+                if place.binding origin.place.binding == origin.place place.overlaps ! && then
+                    true return
+                fi
+            done
+        fi
+        false
+    }
 }
 
 struct BorrowConflict {
@@ -2532,8 +2556,8 @@ impl OwnershipChecker {
         self:$OwnershipChecker
         first:$BorrowOperand
         second:$BorrowOperand
+        first_places:$std::List[Place]
     -> std::Option[BorrowConflict] {
-        first.get_borrow_places = first_places
         second.get_borrow_places = second_places
         for place in first_places.iter do
             for other in second_places.iter do
@@ -6139,6 +6163,117 @@ impl TypeChecker {
         message
     }
 
+    # A local borrow or a stored exclusive field can reach another binding's
+    # storage. Only projected loans of the receiver type can be that storage.
+    # Separating multiple same-type candidates in one holder would require
+    # recording the origin of each stored field independently.
+    fn include_receiver_projections
+        self:$TypeChecker
+        receiver:$TypedValue
+        places:mut$std::List[Place]
+    {
+        if receiver.type_value.is_exclusive_borrow ! then
+            return
+        fi
+        if receiver.place std::Option::Some(place) is then
+            place.binding
+        elif receiver.borrow_aliases.length 1 == then
+            0 receiver
+                .borrow_aliases
+                .get
+                .unwrap
+                .binding
+        else
+            return
+        fi = name: $std::String
+        if name.as_str self.ownership.find_binding_loans std::Option::Some(binding) is else
+            return
+        fi
+        if binding.origins.live std::Option::Some(loans) is else
+            return
+        fi
+        for loan in loans.iter do
+            if
+                loan.exclusive ! loan
+                    .place
+                    .fields
+                    .is_empty ||
+            then
+                continue
+            fi
+            if loan.kind OriginKind::LocalReborrow(_) is then
+                if self.ownership.binding_loans loan.is_current_reborrow ! then
+                    continue
+                fi
+            elif loan.kind OriginKind::Place is ! then
+                continue
+            fi
+            if loan.place self.resolve_projected_members std::Option::Some(members) is then
+                members.pop.unwrap = member
+                receiver.type_value.dereference = target
+                if member.typ.dereference target.eq then
+                    loan.place.clone places.push
+                fi
+            fi
+        done
+    }
+
+    # Projecting through a borrowed local can also keep a loan on its
+    # original storage. Copied payloads do not borrow that storage.
+    fn include_projection_storage self:$TypeChecker places:mut$std::List[Place] {
+        for index in places.length 0 std::Range::new do
+            index places.get.unwrap = place
+            if place.fields.is_empty then
+                continue
+            fi
+            if place.binding.as_str self.ownership.find_binding_loans std::Option::Some(binding) is then
+                if binding.storage std::Option::Some(storage) is then
+                    storage.clone places.push
+                fi
+            fi
+        done
+    }
+
+    fn get_call_borrow_places
+        self:$TypeChecker
+        first:$BorrowOperand
+        second:$BorrowOperand
+        operation:$StackOperation
+    -> std::List[Place] {
+        first.get_borrow_places = places
+        if operation StackOperation::Call(name _ _) is first.typ.is_exclusive_borrow && else
+            places return
+        fi
+        if
+            common::MemberAccessKind::Write first.value.type_value name self.find_struct_accessor_field.is_none
+        then
+            places return
+        fi
+        # The setter cannot store a borrow into the containing owner (ADR-0115).
+        if
+            first
+                .value
+                .type_value
+                .is_exclusive_borrow
+        then
+            # A stored borrow such as holder.child points outside the holder.
+            std::List[Place]::new = targets
+            targets first.value self.include_receiver_projections
+            targets self.include_projection_storage
+            for target in targets.iter do
+                if target.fields.is_empty target second.borrows_sibling || then
+                    target.binding.as_str Place::new places.push
+                fi
+            done
+            places return
+        fi
+        places self.include_projection_storage
+        for place in places.iter_mut do
+            std::List[std::String]::new = place.fields
+        done
+        places
+    }
+
     fn report_call_borrow_conflicts
         self:mut$TypeChecker
         effect:$common::StackEffect
@@ -6189,7 +6324,8 @@ impl TypeChecker {
                         continue
                     fi
                     second_value second_type BorrowOperand = second
-                    if second first self.ownership.find_borrow_conflict std::Option::Some(conflict) is then
+                    operation second first self.get_call_borrow_places = first_places
+                    if first_places second first self.ownership.find_borrow_conflict std::Option::Some(conflict) is then
                         operation second_parameter first_parameter conflict self.call_borrow_conflict_message = message
                         self.current_location message common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
                         first_index ParameterIndex reported.add
@@ -6498,7 +6634,7 @@ impl TypeChecker {
         field:$std::Option[std::String]
         result_use:CallResultUse
         projected_place:$std::Option[Place]
-        receiver_aliases:$ReceiverAliases
+        receiver_aliases:ReceiverAliases
         receiver_capability:$ValueCapability
         shared_origins:$std::Option[std::List[Origin]]
         function_opt:mut$std::Option[common::Function]
@@ -6537,6 +6673,17 @@ impl TypeChecker {
         fi
         value_type.has_unresolved_type_var
         self.store value_type.has_mutable_payload || = mutable_payload
+        if duplicable then
+            # A copied payload leaves its access loan behind. Borrowed fields
+            # still keep the complete input of an opaque call (ADR-0108).
+            while receiver_aliases.storage.is_empty ! do
+                receiver_aliases
+                    .storage
+                    .pop
+                    .unwrap receiver_aliases.places.push
+            done
+            receiver_aliases.places self.include_projection_storage
+        fi
         value_index self
             .stack
             .values
@@ -7521,7 +7668,7 @@ impl TypeChecker {
         std::Option[std::String]::None = field
         CallResultUse::Value = getter_use
         std::Option[Place]::None = projected_place
-        false std::List[Place]::new ReceiverAliases = receiver_aliases
+        std::List[Place]::new false std::List[Place]::new ReceiverAliases = receiver_aliases
         ValueCapability::Shared = receiver_capability
         if
             operation StackOperation::Call(name _ result_use) is
@@ -7544,7 +7691,9 @@ impl TypeChecker {
             if field.clone std::Option::Some(field_name) is then
                 result_use copy = getter_use
                 receiver_value.capability = receiver_capability
-                receiver_value.direct_read receiver_value.borrow_aliases.clone ReceiverAliases = receiver_aliases
+                receiver_value.direct_read = receiver_aliases.direct_read
+                receiver_value.borrow_aliases.clone = receiver_aliases.places
+                receiver_aliases.storage receiver_value self.include_receiver_projections
                 if receiver_value.place std::Option::Some(place) is then
                     field_name.as_str place.project = projected
                     projected.clone std::Option::Some = projected_place
@@ -13664,7 +13813,9 @@ impl TypeChecker {
                 then
                     continue
                 fi
-                if current previous self.ownership.find_borrow_conflict std::Option::Some(conflict) is then
+                if
+                    previous.get_borrow_places current previous self.ownership.find_borrow_conflict std::Option::Some(conflict) is
+                then
                     self.current_location "constructor" self.scope conflict.format
                     common::ErrorKind::InvalidVariable self.diagnostics.record_error_string
                     return
