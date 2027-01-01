@@ -61,10 +61,18 @@ enum CallResultUse derives std::Copy {
     FieldReceiver
 }
 
+enum FieldAccess {
+    None
+    # A lambda can infer the receiver as an input. Its getter still lends
+    # the result even when there is no stack value to project.
+    Read(std::Option[std::String])
+    Write(std::String)
+}
+
 # Execution removes the callable before applying its effect. The operation
 # still determines how to check the arguments and propagate stored borrows.
 enum StackOperation {
-    Call($str common::FunctionRole CallConsumer)
+    Call($str common::FunctionRole CallConsumer FieldAccess)
     DeferredMethod($str)
     Exec
     FunctionReference
@@ -74,7 +82,7 @@ enum StackOperation {
 impl StackOperation {
     fn diagnostic_name self:$StackOperation -> std::Option[std::String] {
         self match
-            StackOperation::Call(name _ _) => name.to_str std::Option::Some
+            StackOperation::Call(name _ _ _) => name.to_str std::Option::Some
             StackOperation::DeferredMethod(name) => name.to_str std::Option::Some
             StackOperation::Exec => "exec".to_str std::Option::Some
             StackOperation::FunctionReference | StackOperation::Primitive => std::Option[std::String]::None
@@ -83,7 +91,7 @@ impl StackOperation {
 
     fn needs_mutable_origins self:$StackOperation checks:$SemanticChecks -> bool {
         self match
-            StackOperation::Call(name _ _) => {
+            StackOperation::Call(name _ _ _) => {
                 if name checks.functions.get_str std::Option::Some(FunctionWork::Reserved(_)) is then
                     false return
                 fi
@@ -6896,12 +6904,10 @@ impl TypeChecker {
         operation:$StackOperation
     -> std::List[Place] {
         first.get_borrow_places = places
-        if operation StackOperation::Call(name _ _) is first.typ.is_exclusive_borrow && else
-            places return
-        fi
         if
-            common::MemberAccessKind::Write first.value.type_value name self.find_struct_accessor_field.is_none
-        then
+            operation StackOperation::Call(_ _ _ FieldAccess::Write(_)) is
+            first.typ.is_exclusive_borrow &&
+        else
             places return
         fi
         # The setter cannot store a borrow into the containing owner (ADR-0115).
@@ -7000,7 +7006,6 @@ impl TypeChecker {
         bindings:mut$std::Map[std::String common::Type]
         reported:$std::Set[ParameterIndex]
         operation:$StackOperation
-        field:$std::Option[std::String]
     {
         self
             .stack
@@ -7026,14 +7031,24 @@ impl TypeChecker {
                     .get
                     .unwrap = argument
                 argument.get_borrow_places = argument_places
-                if argument.place.is_none field std::Option::Some(name) is && then
-                    for place in argument_places.iter_mut do
-                        name.clone place.fields.push
-                    done
-                fi
                 parameter_type.is_exclusive_borrow borrow_access = access
-                if index 0 == parameter_type.is_exclusive_borrow && then
-                    argument_places argument.type_value operation self.project_setter_target = access
+                if
+                    argument.place.is_none
+                    operation StackOperation::Call(_ _ _ FieldAccess::Read(std::Option::Some(field))) is &&
+                then
+                    for place in argument_places.iter_mut do
+                        field.clone place.fields.push
+                    done
+                elif
+                    index 0 == parameter_type.is_exclusive_borrow &&
+                    operation StackOperation::Call(_ _ _ FieldAccess::Write(field)) is &&
+                then
+                    # Narrow only the live loan check. Stored origins and
+                    # self-reference checks still need the complete receiver.
+                    for place in argument_places.iter_mut do
+                        field.clone place.fields.push
+                    done
+                    LoanAccess::ReplaceField = access
                 fi
                 before_arguments argument_places access self.report_place_loan_conflict
             fi
@@ -7118,47 +7133,46 @@ impl TypeChecker {
         bindings
     }
 
-    # Only the written field conflicts with existing loans. Keep the receiver
-    # intact for stored origins and for rejecting self-references (ADR-0115).
-    fn project_setter_target
-        self:$TypeChecker
-        operation:$StackOperation
-        receiver:$common::Type
-        places:mut$std::List[Place]
-    -> LoanAccess {
-        if operation StackOperation::Call(name _ _) is else
-            LoanAccess::Exclusive return
-        fi
+    fn resolve_field_access self:$TypeChecker function_name:$str -> FieldAccess {
         if
-            common::MemberAccessKind::Write receiver name self.find_struct_accessor_field
-            std::Option::Some(field) is
+            function_name self
+                .store
+                .member_accessors
+                .get_str std::Option::Some(accessor) is
         else
-            LoanAccess::Exclusive return
+            FieldAccess::None return
         fi
-        for place in places.iter_mut do
-            field.clone place.fields.push
-        done
-        LoanAccess::ReplaceField
+        accessor.member self.receiver_field = field
+        if accessor.kind common::MemberAccessKind::Read == then
+            field FieldAccess::Read return
+        fi
+        field match
+            std::Option::Some(name) => name FieldAccess::Write
+            std::Option::None => FieldAccess::None
+        end
     }
 
-    fn find_struct_accessor_field
+    fn receiver_field
         self:$TypeChecker
-        function_name:$str
-        receiver:$common::Type
-        kind:common::MemberAccessKind
+        member:$common::StructMemberAccess
     -> std::Option[std::String] {
-        function_name self
-            .store
-            .member_accessors
-            .get_str match
-            std::Option::Some(found) => found
-            std::Option::None => std::Option[std::String]::None return
-        end = accessor
-        if accessor.kind kind != then
+        self
+            .stack
+            .values
+            .length = depth
+        if depth 0 == then
             std::Option[std::String]::None return
         fi
-        receiver.dereference.match_base = struct_name
-        if accessor.member.struct_name struct_name != then
+        depth 1 - self
+            .stack
+            .values
+            .get
+            .unwrap = receiver
+        receiver
+            .type_value
+            .dereference
+            .match_base = struct_name
+        if member.struct_name struct_name != then
             std::Option[std::String]::None return
         fi
         if
@@ -7166,24 +7180,32 @@ impl TypeChecker {
                 .store
                 .structs
                 .get_str std::Option::Some(casa_struct) is
-        then
-            if accessor.member.member_index casa_struct.members.length < then
-                accessor.member.member_index casa_struct
-                    .members
-                    .get
-                    .unwrap
-                    .name
-                    .clone std::Option::Some return
-            fi
+        else
+            std::Option[std::String]::None return
         fi
-        std::Option[std::String]::None
+        if member.member_index casa_struct.members.get std::Option::Some(field) is else
+            std::Option[std::String]::None return
+        fi
+        field.name.clone std::Option::Some
     }
 
-    pub fn mark_struct_getter_borrow
+    # A getter view without a place, such as a field of a call result, has no
+    # binding that can address the field. Keep a borrowed receiver in a
+    # compiler binding so a scalar borrow of the view does not borrow a
+    # temporary copy. An owned temporary receiver ends with the call, so a
+    # copy of its field is equivalent.
+    fn finish_getter_receiver
         self:mut$TypeChecker
-        function_name:$str
+        operation:$StackOperation
         receiver_capability:$ValueCapability
+        effect:$common::StackEffect
+        op:mut$common::Op
+        emitted_ops:mut$std::List[common::Op]
+        function_opt:mut$std::Option[common::Function]
     {
+        if operation StackOperation::Call(_ _ _ FieldAccess::Read(projection)) is else
+            return
+        fi
         if
             self
                 .stack
@@ -7192,20 +7214,11 @@ impl TypeChecker {
         then
             return
         fi
-        function_name self
-            .store
-            .member_accessors
-            .get_str match
-            std::Option::Some(found) => found
-            std::Option::None => return
-        end = accessor
-        if accessor.kind common::MemberAccessKind::Read != then
-            return
-        fi
         self
             .stack
             .values
-            .length 1 - self
+            .length 1 - = index
+        index self
             .stack
             .values
             .get_mut
@@ -7217,54 +7230,12 @@ impl TypeChecker {
                 ValueCapability::Exclusive
             fi = value.capability
         fi
-    }
-
-    # A getter view without a place, such as a field of a call result, has no
-    # binding that can address the field. Keep a borrowed receiver in a
-    # compiler binding so a scalar borrow of the view does not borrow a
-    # temporary copy. An owned temporary receiver ends with the call, so a
-    # copy of its field is equivalent.
-    fn bind_struct_getter_receiver
-        self:mut$TypeChecker
-        function_name:$str
-        receiver_capability:$ValueCapability
-        effect:$common::StackEffect
-        op:mut$common::Op
-        emitted_ops:mut$std::List[common::Op]
-        function_opt:mut$std::Option[common::Function]
-    {
+        if projection std::Option::Some(field) is else
+            return
+        fi
         if
-            receiver_capability ValueCapability::Owned is
-            self
-                .stack
-                .values
-                .is_empty ||
-            0 effect
-                .parameters
-                .length == ||
+            receiver_capability ValueCapability::Owned is effect.parameters.is_empty || value.place.is_some ||
         then
-            return
-        fi
-        0 effect
-            .parameters
-            .get
-            .unwrap = parameter
-        if
-            common::MemberAccessKind::Read parameter.typ function_name
-            self.find_struct_accessor_field std::Option::Some(field) is
-        else
-            return
-        fi
-        self
-            .stack
-            .values
-            .length 1 - = index
-        index self
-            .stack
-            .values
-            .get
-            .unwrap = value
-        if value.place.is_some then
             return
         fi
         # Other views already hold the field address.
@@ -7279,6 +7250,10 @@ impl TypeChecker {
             return
         fi
         f"$getter_receiver_{op.id}" = name
+        0 effect
+            .parameters
+            .get
+            .unwrap = parameter
         op.call_bindings parameter.typ.substitute = binding_type
         function_opt emitted_ops op 0 binding_type name.as_str self.bind_temporary
         field.as_str name.as_str Place::new.project std::Option::Some = projected
@@ -7318,9 +7293,9 @@ impl TypeChecker {
         std::Option[std::List[Origin]]::None FieldTarget::Possible
     }
 
-    pub fn finish_struct_getter
+    fn finish_struct_getter
         self:mut$TypeChecker
-        field:$std::Option[std::String]
+        operation:$StackOperation
         result_use:CallResultUse
         projected_place:$std::Option[Place]
         receiver:GetterReceiver
@@ -7328,7 +7303,7 @@ impl TypeChecker {
         sources:$ReturnOriginSources
         function_opt:mut$std::Option[common::Function]
     {
-        if field std::Option::Some(field_name) is else
+        if operation StackOperation::Call(_ _ _ FieldAccess::Read(std::Option::Some(field_name))) is else
             return
         fi
         if
@@ -8687,22 +8662,14 @@ impl TypeChecker {
         function_opt:mut$std::Option[common::Function]
         binding_conflicts:std::Set[ParameterIndex]
     {
-        if operation StackOperation::Call(_ common::FunctionRole::ArrayGet _) is then
+        if operation StackOperation::Call(_ common::FunctionRole::ArrayGet _ _) is then
             effect self.check_constant_array_index
         fi
-        std::Option[std::String]::None = field
-        std::Option[std::String]::None = setter
         CallResultUse::Value = getter_use
         std::Option[Place]::None = projected_place
         std::List[Place]::new BorrowStorage::new GetterReceiver = receiver
         ValueCapability::Shared = receiver_capability
-        if
-            operation StackOperation::Call(name _ _) is
-            0 self
-                .stack
-                .values
-                .length != &&
-        then
+        if operation StackOperation::Call(_ _ _ FieldAccess::Read(std::Option::Some(field_name))) is then
             self
                 .stack
                 .values
@@ -8712,34 +8679,22 @@ impl TypeChecker {
                 .values
                 .get
                 .unwrap = receiver_value
-            common::MemberAccessKind::Read receiver_value.type_value name
-            self.find_struct_accessor_field = field
-            if
-                field.is_none self
+            receiver_value.capability = receiver_capability
+            receiver.projections receiver_value self.include_receiver_projections
+            receiver_value
+                .origins
+                .storage
+                .clone = receiver.projected_storage
+            field_name.as_str receiver.projected_storage.project
+            if receiver_value.place std::Option::Some(place) is then
+                field_name.as_str place.project = projected
+                projected.clone std::Option::Some = projected_place
+                receiver_index self
                     .stack
                     .values
-                    .length 2 >= &&
-            then
-                common::MemberAccessKind::Write receiver_value.type_value name self.find_struct_accessor_field = setter
-            fi
-            if field.clone std::Option::Some(field_name) is then
-                receiver_value.capability = receiver_capability
-                receiver.projections receiver_value self.include_receiver_projections
-                receiver_value
-                    .origins
-                    .storage
-                    .clone = receiver.projected_storage
-                field_name.as_str receiver.projected_storage.project
-                if receiver_value.place std::Option::Some(place) is then
-                    field_name.as_str place.project = projected
-                    projected.clone std::Option::Some = projected_place
-                    receiver_index self
-                        .stack
-                        .values
-                        .get_mut
-                        .unwrap = stored_receiver
-                    projected std::Option::Some = stored_receiver.place
-                fi
+                    .get_mut
+                    .unwrap = stored_receiver
+                projected std::Option::Some = stored_receiver.place
             fi
         fi
         std::Map[std::String common::Type]::new = bindings
@@ -8775,7 +8730,7 @@ impl TypeChecker {
         false = returns_unresolved_type
         for return_type in effect.return_types.iter do
             bindings return_type.substitute = resolved_return
-            if field.is_some operation StackOperation::Call(_ _ consumer) is && then
+            if operation StackOperation::Call(_ _ consumer FieldAccess::Read(std::Option::Some(_))) is then
                 resolved_return consumer self.getter_result_use = getter_use
             fi
             if common::make_ptr_type resolved_return.eq then
@@ -8809,7 +8764,7 @@ impl TypeChecker {
             # An intermediate getter only projects storage.
             # Its consumer checks the full path, including any overlapping parent.
             if getter_use CallResultUse::Value is then
-                field operation reported bindings effect self.check_live_borrow_conflicts
+                operation reported bindings effect self.check_live_borrow_conflicts
             fi
         elif returns_borrow then
             CallOriginMode::Shared bindings effect self.collect_call_origins = shared_origins
@@ -8831,7 +8786,13 @@ impl TypeChecker {
             type_variable_cleanup: type_variable_cleanup_origins
         } = return_origin_sources
         if self.checks operation.needs_mutable_origins then
-            if setter std::Option::Some(name) is then
+            if
+                operation StackOperation::Call(_ _ _ FieldAccess::Write(name)) is
+                self
+                    .stack
+                    .values
+                    .length 2 >= &&
+            then
                 bindings 1 effect
                     .parameters
                     .get
@@ -8886,7 +8847,7 @@ impl TypeChecker {
                 fi
             done
             function_opt return_origin_sources receiver_capability receiver projected_place
-            getter_use field self.finish_struct_getter
+            getter_use operation self.finish_struct_getter
             return
         fi
 
@@ -8968,7 +8929,7 @@ impl TypeChecker {
             fi
         done
         function_opt return_origin_sources receiver_capability receiver projected_place
-        getter_use field self.finish_struct_getter
+        getter_use operation self.finish_struct_getter
     }
 }
 
@@ -13330,27 +13291,20 @@ impl TypeChecker {
         fi
     }
 
-    fn check_function_call
+    fn check_resolved_call
         self:mut$TypeChecker
         op:mut$common::Op
         emitted_ops:mut$std::List[common::Op]
         function_opt:mut$std::Option[common::Function]
         fn_name:$str
+        function:$CheckedFunction
+        receiver_capability:ValueCapability
         consumer:CallConsumer
     {
-        self.infer_parameters self.checks self.diagnostics self.store fn_name ensure_checked_function = fn_opt
-        if fn_opt std::Option::Some(function) is else
-            false = self.facts_available
-            return
-        fi
-        function.is_non_returning = is_non_returning
-        function.role = role
-        function.into_parts = is_unsafe = signature
-        signature.get = effect
-        if is_unsafe then
+        if function.is_unsafe then
             fn_name op self.require_unsafe
         fi
-        self.get_top_value_capability = call_receiver_capability
+        function.stack_effect = effect
         std::Set[ParameterIndex]::new = binding_conflicts
         if
             0 effect.type_vars.length !=
@@ -13365,18 +13319,35 @@ impl TypeChecker {
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
         CallStackLayout::ArgumentsOnly bound_effect fn_name self.add_stack_aware_call
         = return_summary
-        consumer role fn_name StackOperation::Call = operation
+        fn_name self.resolve_field_access = accessor
+        accessor consumer function.role fn_name StackOperation::Call = operation
         binding_conflicts function_opt op.type_hint.clone operation effect
         self.apply_stack_effect
         function_opt return_summary self.apply_call_return_summary
         return_summary.callables self.stack.set_return_callables
-        call_receiver_capability fn_name self.mark_struct_getter_borrow
-        function_opt emitted_ops op effect call_receiver_capability fn_name
-        self.bind_struct_getter_receiver
-        if op.type_hint std::Option::Some(explicit_type) is then
-            function_opt fn_name op.location effect explicit_type self.check_explicit_call_type
+        function_opt emitted_ops op effect receiver_capability operation
+        self.finish_getter_receiver
+    }
+
+    fn check_function_call
+        self:mut$TypeChecker
+        op:mut$common::Op
+        emitted_ops:mut$std::List[common::Op]
+        function_opt:mut$std::Option[common::Function]
+        fn_name:$str
+        consumer:CallConsumer
+    {
+        self.infer_parameters self.checks self.diagnostics self.store fn_name ensure_checked_function = fn_opt
+        if fn_opt std::Option::Some(function) is else
+            false = self.facts_available
+            return
         fi
-        if is_non_returning then
+        self.get_top_value_capability = receiver_capability
+        consumer receiver_capability function fn_name function_opt emitted_ops op self.check_resolved_call
+        if op.type_hint std::Option::Some(explicit_type) is then
+            function_opt fn_name op.location function.stack_effect explicit_type self.check_explicit_call_type
+        fi
+        if function.is_non_returning then
             self.end_path
         fi
     }
@@ -15502,36 +15473,9 @@ impl TypeChecker {
             op.location method_name.as_str receiver self.report_unresolved_method
             return
         fi
-        function.is_non_returning = is_non_returning
-        function.role = role
-        function.into_parts = is_unsafe = signature
-        signature.get = effect
-        if is_unsafe then
-            fn_name.as_str op self.require_unsafe
-        fi
-        std::Set[ParameterIndex]::new = binding_conflicts
-        if
-            0 effect.type_vars.length != 0 effect
-                .const_params
-                .length != ||
-        then
-            binding_conflicts op.type_hint.clone function_opt op.location effect
-            self.resolve_generic_call_bindings = op.call_bindings
-        fi
-        op.call_bindings effect common::apply_type_subs_to_stack_effect = bound_effect
-        function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
-        CallStackLayout::ArgumentsOnly bound_effect fn_name.as_str self.add_stack_aware_call
-        = method_return_summary
-        consumer role fn_name.as_str StackOperation::Call = operation
-        binding_conflicts function_opt op.type_hint.clone operation effect
-        self.apply_stack_effect
-        function_opt method_return_summary self.apply_call_return_summary
-        method_return_summary.callables self.stack.set_return_callables
-        receiver_capability fn_name.as_str self.mark_struct_getter_borrow
-        function_opt emitted_ops op effect receiver_capability fn_name.as_str
-        self.bind_struct_getter_receiver
+        consumer receiver_capability function fn_name.as_str function_opt emitted_ops op self.check_resolved_call
         fn_name common::OpValue::FnCall op common::Op::set_value
-        if is_non_returning then
+        if function.is_non_returning then
             self.end_path
         fi
     }
