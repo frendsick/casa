@@ -81,11 +81,21 @@ an unresolved binding or inferred type as verified. This follows the
 [tooling recovery contract](0172-editor-products-retain-verified-source-facts.md).
 
 Dispatch and dependencies use the same final receiver and implementation
-context. A preliminary dependency scan may discover names, but its candidate
-method is never an authoritative target. Defaulted receiver guesses can differ from the final capability or installed
-Clone candidate. One final semantic decision must drive both outputs. Later
-private traversals may consume its established target for editor facts,
-reachability, or code emission without resolving it again.
+context. A preliminary lookup can miss a Clone candidate or use the wrong
+receiver capability. The checker records the final target once. Later passes
+use that target for editor facts, reachability and code emission.
+
+Checked bodies retain selected calls and function references in source order.
+For example, the checker visits a match guard before its arm. Generic cycle
+validation includes calls in unreachable source and follows cleanup dependencies
+separately. Specialization visits reachable targets. The checker binds callable
+arguments by parameter position and tracks returned targets by result position
+as it settles recursive calls.
+
+[Qualified imports](0168-imports-expose-qualified-names-only.md) require checking
+all imported declarations. Import discovery and diagnostics keep their own
+source order. A separate list of symbol, type and call dependencies would
+duplicate checked facts and require rollback after a failed operation.
 
 The semantic body has structured `If`, `Loop`, `Match`, and expression nodes,
 plus leaves for resolved actions. A leaf carries only the facts its consumer
