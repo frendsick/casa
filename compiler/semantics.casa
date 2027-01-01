@@ -3700,8 +3700,6 @@ struct TypeChecker {
     active_calls:               std::Set[std::String]
     checks:                     mut$SemanticChecks
     infer_parameters:           bool
-    ordered_facts:              std::List[SemanticDependency]
-    seen_dependencies:          std::Set[std::String]
     diagnostics:                mut$error::Diagnostics
     facts_available:            bool
     errors_before_check:        u64
@@ -3710,25 +3708,11 @@ struct TypeChecker {
 }
 
 pub struct FunctionSemantics {
-    pub ordered_facts:    std::List[SemanticDependency]
     pub inferred_effect:  common::StackEffect
     pub operations:       std::List[common::Op]
     pub diagnostics:      error::Diagnostics
     pub return_callables: std::List[std::Set[CallableTarget]]
     pub checked_function: std::Option[common::Function]
-}
-
-impl FunctionSemantics {
-    pub fn has_symbol_dependency self:$FunctionSemantics dependency:$str -> bool {
-        for fact in self.ordered_facts.iter do
-            if fact SemanticDependency::Symbol(symbol) is then
-                if symbol.as_str dependency == then
-                    true return
-                fi
-            fi
-        done
-        false
-    }
 }
 
 enum FunctionWork derives std::Clone {
@@ -4029,24 +4013,6 @@ impl SemanticChecks {
             CallableTarget::Contract callables.remove
         done
         resolved
-    }
-
-    fn resolve_dependency_callables
-        self:$SemanticChecks
-        facts:std::List[SemanticDependency]
-    -> std::List[SemanticDependency] {
-        for fact in facts.iter_mut do
-            fact match
-                SemanticDependency::BoundCall(call) => {
-                    call.argument_callables self.resolve_callable_sets = call.argument_callables
-                }
-                SemanticDependency::DefaultMethodCall(call) => {
-                    call.argument_callables self.resolve_callable_sets = call.argument_callables
-                }
-                _ => {}
-            end
-        done
-        facts
     }
 
     fn has_pending_callables self:$SemanticChecks callables:$std::Set[CallableTarget] -> bool {
@@ -4577,26 +4543,6 @@ pub fn finish_root_semantics
     store root bodies verified bindings
 }
 
-pub enum SemanticDependency derives std::Clone {
-    Symbol(std::String)
-    Call(std::String)
-    BoundCall(SemanticBoundCall)
-    DefaultMethodCall(SemanticDefaultMethodCall)
-    Type(common::Type)
-}
-
-pub struct SemanticBoundCall derives std::Clone {
-    pub function_name:      std::String
-    pub argument_callables: std::List[std::Set[CallableTarget]]
-}
-
-pub struct SemanticDefaultMethodCall derives std::Clone {
-    pub trait_name:         std::String
-    pub method_name:        std::String
-    pub stack_effect:       common::StackEffect
-    pub argument_callables: std::List[std::Set[CallableTarget]]
-}
-
 pub fn unsafe_operation_name operation:$common::OpValue -> str {
     # Callers already classify the operation as unsafe. Keep enforcement if a name is missing.
     operation match
@@ -4642,8 +4588,6 @@ impl TypeChecker {
         diagnostics.error_count # errors_before_check
         true # facts_available
         diagnostics # diagnostics
-        std::Set[std::String]::new # seen_dependencies
-        std::List[SemanticDependency]::new # ordered_facts
         infer_parameters # infer_parameters
         checks # checks
         active_calls # active_calls
@@ -8895,11 +8839,6 @@ impl TypeChecker {
         done
         ExpectationContext::None = self.current_expect_ctx
 
-        self.store bindings effect rules::collect_bound_semantic_dependencies
-        = bound_dependencies
-        for dependency in bound_dependencies.iter do
-            dependency.as_str self.add_symbol_dependency
-        done
         # Push resolved return types
         for return_type in effect.return_types.iter do
             bindings return_type.substitute = resolved_return
@@ -9438,10 +9377,8 @@ impl TypeChecker {
             return
         fi
         # User-defined types must satisfy PartialEq (or PartialOrd) explicitly.
-        trait_name self.add_symbol_dependency
         self.store function_opt type1_t rules::make_type_borrow_option cmp_value rules::analyze_operation
         = semantics
-        semantics self.record_decision_dependencies
         trait_name.to_str common::GenericType::new common::Type::Generic = trait_type
         if
             self.checks self.diagnostics self.store function_opt trait_type type1_t check_trait_satisfaction !
@@ -9761,7 +9698,6 @@ impl TypeChecker {
         fi
         self.store function_opt std::Option[common::Type]::None op.value
         rules::analyze_operation = semantics
-        semantics self.record_decision_dependencies
         if semantics.stack_effect std::Option::Some(stored_effect) is then
             stored_effect.clone = effect
             0 effect self.record_scalar_arguments
@@ -10000,7 +9936,6 @@ impl TypeChecker {
         fi
         self.store function_opt std::Option[common::Type]::None op.value
         rules::analyze_operation = semantics
-        semantics self.record_decision_dependencies
         if semantics.into_stack_effect std::Option::Some(effect) is then
             # Logical primitives consume scalar values, even when their generic
             # parameter accepts a borrow that a named call would preserve.
@@ -11001,7 +10936,6 @@ impl TypeChecker {
         fi
         self.store function_opt receiver rules::make_type_borrow_option op.value rules::analyze_operation
         = semantics
-        semantics self.record_decision_dependencies
         if semantics.into_method std::Option::Some(method) is then
             method.stack_effect.clone = effect
             method.dispatch.clone_trait_type = trait_type
@@ -11038,7 +10972,6 @@ impl TypeChecker {
         if op.value.clone common::OpValue::TraitMethodRef(call) is then
             self.store function_opt call.receiver rules::make_type_borrow_option op.value rules::analyze_operation
             = semantics
-            semantics self.record_decision_dependencies
             if semantics.into_method std::Option::Some(method) is then
                 method.stack_effect.clone = effect
                 effect common::stack_effect_to_function_type self.stack_push_type
@@ -13317,7 +13250,7 @@ impl TypeChecker {
         fi
         op.call_bindings effect common::apply_type_subs_to_stack_effect = bound_effect
         function_opt emitted_ops op 0 bound_effect self.bind_borrowed_temporaries
-        CallStackLayout::ArgumentsOnly bound_effect fn_name self.add_stack_aware_call
+        CallStackLayout::ArgumentsOnly bound_effect fn_name self.resolve_stack_call_summary
         = return_summary
         fn_name self.resolve_field_access = accessor
         accessor consumer function.role fn_name StackOperation::Call = operation
@@ -13836,7 +13769,6 @@ impl TypeChecker {
             self.stack_pop_drop
             return
         fi
-        common::STD_DISPLAY_TRAIT self.add_symbol_dependency
         "to_str".to_str common::OpValue::MethodCall op common::Op::set_value
         function_opt emitted_ops op self.check_method_call
         op.location common::OpValue::Print common::Op::new = print_op
@@ -14373,14 +14305,12 @@ impl TypeChecker {
                 has_raw_storage: raw_storage
                 mutation_summaries: mutations
                 facts_available: available
-                ordered_facts: dependencies
             } => {
                 guard_returns = self.returns
                 remaining_uses = self.ownership.uses
                 raw_storage self.has_raw_storage || = self.has_raw_storage
                 mutations self.mutation_summaries TypeChecker::merge_mutation_summaries
                 available = self.facts_available
-                dependencies self.merge_dependencies
             }
         end
 
@@ -15424,7 +15354,6 @@ impl TypeChecker {
         method_value.clone = analyzed_method_value
         self.store function_opt lookup_receiver rules::make_type_borrow_option analyzed_method_value
         rules::analyze_operation = semantics
-        semantics self.record_decision_dependencies
         if semantics.into_method std::Option::Some(method_semantics) is else
             op.location method_name.as_str receiver self.report_unresolved_method
             return
@@ -15457,10 +15386,6 @@ impl TypeChecker {
             return
         fi
         if method_semantics.dispatch rules::MethodDispatch::DefaultMethod(target) is then
-            CallStackLayout::ArgumentsOnly method_semantics.stack_effect
-            self.bind_stack_callable_arguments = method_argument_callables
-            method_argument_callables receiver_target method_semantics.stack_effect target
-            self.add_default_method_dependency
             self.checks self.diagnostics self.store receiver_target target
             instantiate_default_trait_method = default_inst_opt
             if default_inst_opt std::Option::Some(default_name) is then
@@ -15564,7 +15489,6 @@ impl TypeChecker {
             common::make_string_type self.stack_push_type
             return
         fi
-        common::STD_DISPLAY_TRAIT self.add_symbol_dependency
         "to_str".to_str common::OpValue::MethodCall op common::Op::set_value
         function_opt emitted_ops op self.check_method_call
     }
@@ -15909,15 +15833,6 @@ impl TypeChecker {
             1 += offset
         done
         argument_callables
-    }
-
-    fn has_callable_arguments argument_callables:$std::List[std::Set[CallableTarget]] -> bool {
-        for callables in argument_callables.iter do
-            if callables.is_empty ! then
-                true return
-            fi
-        done
-        false
     }
 
     fn merge_return_callables
@@ -16535,7 +16450,7 @@ impl TypeChecker {
         done
     }
 
-    fn add_stack_aware_call
+    fn resolve_stack_call_summary
         self:mut$TypeChecker
         function_name:$str
         effect:$common::StackEffect
@@ -16543,12 +16458,6 @@ impl TypeChecker {
     -> CallReturnSummary {
         # Borrowed temporaries must already have places before sources are resolved.
         layout effect self.bind_stack_callable_arguments = argument_callables
-        if argument_callables TypeChecker::has_callable_arguments then
-            argument_callables.clone function_name.to_str SemanticBoundCall
-            SemanticDependency::BoundCall self.ordered_facts.push
-        else
-            function_name.to_str SemanticDependency::Call self.ordered_facts.push
-        fi
         argument_callables function_name self.collect_function_return_summary = symbolic
         layout symbolic effect self.resolve_call_return_summary
     }
@@ -16569,166 +16478,13 @@ impl TypeChecker {
             if function_name.as_str self.store.get_function std::Option::Some(function) is then
                 function.stack_effect argument_effect copy_parameter_names
             fi
-            CallStackLayout::CallableOnTop argument_effect function_name.as_str self.add_stack_aware_call = returned
+            CallStackLayout::CallableOnTop argument_effect function_name.as_str self.resolve_stack_call_summary = returned
             if returned.origins.is_empty effect.return_types.is_empty ! && then
                 false = precise
             fi
             returned summary TypeChecker::merge_call_return_summaries
         done
         summary precise
-    }
-
-    fn add_symbol_dependency self:mut$TypeChecker dependency:$str {
-        if dependency self.seen_dependencies.has_str then
-            return
-        fi
-        dependency self.seen_dependencies.add_str
-        dependency.to_str SemanticDependency::Symbol self.ordered_facts.push
-    }
-
-    fn merge_dependencies self:mut$TypeChecker dependencies:$std::List[SemanticDependency] {
-        for dependency in dependencies.iter do
-            if dependency SemanticDependency::Symbol(symbol) is then
-                symbol.as_str self.add_symbol_dependency
-            else
-                dependency.clone self.ordered_facts.push
-            fi
-        done
-    }
-
-    fn collect_pattern_dependency self:mut$TypeChecker value:$common::PatternValue {
-        value match
-            common::PatternValue::Struct(struct_pattern) => {
-                struct_pattern.struct_name.as_str self.add_symbol_dependency
-                for field in struct_pattern.bindings.iter do
-                    field.second self.collect_pattern_dependency
-                done
-            }
-            common::PatternValue::EnumVariant(variant) => {
-                if variant.enum_name.is_empty ! then
-                    variant.enum_name.as_str self.add_symbol_dependency
-                fi
-                for child in variant.bindings.iter do
-                    child self.collect_pattern_dependency
-                done
-            }
-            common::PatternValue::Alternatives(alternatives) => {
-                for alternative in alternatives.iter do
-                    alternative self.collect_pattern_dependency
-                done
-            }
-            _ => {}
-        end
-    }
-
-    fn add_default_method_dependency
-        self:mut$TypeChecker
-        method:$rules::DefaultMethod
-        effect:$common::StackEffect
-        receiver:$common::Type
-        argument_callables:$std::List[std::Set[CallableTarget]]
-    {
-        method.trait_type.match_base = trait_name
-        trait_name.as_str self.add_symbol_dependency
-        std::List[std::String]::new = implementations
-        if
-            trait_name.as_str self
-                .store
-                .traits
-                .get_str std::Option::Some(casa_trait) is
-        then
-            casa_trait.clone = trait_definition
-            self.store trait_definition receiver rules::collect_trait_implementation_dependencies
-            = implementations
-        fi
-        for implementation in implementations.iter do
-            implementation.as_str self.add_symbol_dependency
-        done
-        argument_callables.clone
-        effect.clone
-        method.method_name.clone
-        trait_name
-        SemanticDefaultMethodCall
-        SemanticDependency::DefaultMethodCall self.ordered_facts.push
-    }
-
-    fn record_decision_dependencies self:mut$TypeChecker decision:$rules::SemanticFacts {
-        for dependency in decision.dependencies.iter do
-            dependency.as_str self.add_symbol_dependency
-        done
-    }
-
-    fn rollback_operation_facts self:mut$TypeChecker facts_before:u64 {
-        while facts_before self.ordered_facts.length < do
-            self
-                .ordered_facts
-                .pop
-                .unwrap drop
-        done
-        std::Set[std::String]::new = self.seen_dependencies
-        for fact in self.ordered_facts.iter do
-            if fact SemanticDependency::Symbol(name) is then
-                name.clone self.seen_dependencies.add
-            fi
-        done
-    }
-
-    fn collect_operation_facts self:mut$TypeChecker op:$common::Op {
-        if op.type_hint std::Option::Some(type_hint) is then
-            type_hint.clone SemanticDependency::Type self.ordered_facts.push
-        fi
-        if op.deferred_return_hint std::Option::Some(return_hint) is then
-            return_hint.clone SemanticDependency::Type self.ordered_facts.push
-        fi
-
-        op.value match
-            common::OpValue::FnCall(function_name) => {
-                function_name.as_str self.add_symbol_dependency
-            }
-            common::OpValue::FnPush(function_name) => {
-                function_name.as_str self.add_symbol_dependency
-            }
-            common::OpValue::StructNew(casa_struct) => {
-                casa_struct.name.as_str self.add_symbol_dependency
-            }
-            common::OpValue::StructLiteral(literal) => {
-                literal.struct_name.as_str self.add_symbol_dependency
-            }
-            common::OpValue::PushEnumVariant(variant) => {
-                variant.enum_name.as_str self.add_symbol_dependency
-            }
-            common::OpValue::IsCheck(variant) => {
-                variant.clone common::PatternValue::EnumVariant self.collect_pattern_dependency
-            }
-            common::OpValue::SizeOf(target_type) => {
-                target_type.clone SemanticDependency::Type self.ordered_facts.push
-            }
-            common::OpValue::StructMemberProject(member) => {
-                member.struct_name.as_str self.add_symbol_dependency
-            }
-            common::OpValue::StructMemberStore(member) => {
-                member.struct_name.as_str self.add_symbol_dependency
-            }
-            common::OpValue::PtrRead(target_type) => {
-                target_type.clone SemanticDependency::Type self.ordered_facts.push
-            }
-            common::OpValue::PtrWrite(target_type) => {
-                target_type.clone SemanticDependency::Type self.ordered_facts.push
-            }
-            common::OpValue::PtrAsRef(target_type) => {
-                target_type.clone SemanticDependency::Type self.ordered_facts.push
-            }
-            common::OpValue::PtrAsMut(target_type) => {
-                target_type.clone SemanticDependency::Type self.ordered_facts.push
-            }
-            common::OpValue::PtrFromRaw(target_type) => {
-                target_type.clone SemanticDependency::Type self.ordered_facts.push
-            }
-            common::OpValue::MatchArm(arm) => {
-                arm.pattern_value self.collect_pattern_dependency
-            }
-            _ => {}
-        end
     }
 
     pub fn check_copy_operation
@@ -16969,7 +16725,7 @@ impl TypeChecker {
         fi
     }
 
-    fn begin_operation self:mut$TypeChecker operation:mut$common::Op -> u64 u64 {
+    fn begin_operation self:mut$TypeChecker operation:mut$common::Op -> u64 {
         self
             .stack
             .values
@@ -16984,15 +16740,10 @@ impl TypeChecker {
         ExpectationContext::None = self.current_expect_ctx
         false = self.underflow_reported_this_op
         operation self.record_operation_binding_facts
-        self.diagnostics.error_count self.ordered_facts.length
+        self.diagnostics.error_count
     }
 
-    fn finish_operation
-        self:mut$TypeChecker
-        operation:mut$common::Op
-        errors_before:u64
-        facts_before:u64
-    -> bool {
+    fn finish_operation self:mut$TypeChecker operation:mut$common::Op errors_before:u64 -> bool {
         if self.scalar_inputs.is_empty ! then
             self.scalar_inputs.clone = operation.ensure_ownership.scalar_inputs
             std::List[common::ScalarInput]::new = self.scalar_inputs
@@ -17005,13 +16756,10 @@ impl TypeChecker {
         fi
         if succeeded self.facts_available && then
             operation self.record_source_reference
-            operation self.collect_operation_facts
             operation.id self
                 .checks
                 .verified_operations
                 .add
-        else
-            facts_before self.rollback_operation_facts
         fi
         succeeded
     }
@@ -17029,7 +16777,7 @@ impl TypeChecker {
         operation pending_ops.push
         while pending_ops.is_empty ! do
             pending_ops.pop.unwrap = current_op
-            current_op self.begin_operation = facts_before = errors_before
+            current_op self.begin_operation = errors_before
             std::Option[std::String]::None = question_name
             if current_op.value common::OpValue::Question(name) is then
                 name.clone std::Option::Some = question_name
@@ -17069,7 +16817,7 @@ impl TypeChecker {
                 }
             end
             std::Option[SourceWork]::None = source_work
-            facts_before errors_before current_op self.finish_operation = succeeded
+            errors_before current_op self.finish_operation = succeeded
             emitted_ops emitted.append_operations
             current_op.location.clone = origin
             current_op emitted.push_operation
@@ -17098,7 +16846,7 @@ impl TypeChecker {
         function:mut$std::Option[common::Function]
         end_offset:std::Option[u64]
     -> common::Op {
-        operation self.begin_operation = facts_before = errors_before
+        operation self.begin_operation = errors_before
         operation.value match
             common::OpValue::IfStart => end_offset operation self.check_if_block
             common::OpValue::IfCondition => end_offset operation self.check_if_block
@@ -17118,7 +16866,7 @@ impl TypeChecker {
             }
             _ => "Expected a structured source boundary" panic
         end
-        facts_before errors_before operation self.finish_operation drop
+        errors_before operation self.finish_operation drop
         operation
     }
 
@@ -17653,7 +17401,6 @@ pub fn checked_generic_body_effect_matches
 struct CheckedOperations {
     is_valid:                bool
     inferred_effect:         common::StackEffect
-    ordered_facts:           std::List[SemanticDependency]
     return_callables:        std::List[std::Set[CallableTarget]]
     return_origin_summaries: std::List[ValueOrigins]
     mutation_summaries:      std::Map[Origin ValueOrigins]
@@ -17958,7 +17705,7 @@ fn analyze_ops
         .returns
         .callables
         .clone
-    checker.ordered_facts.clone inferred
+    inferred
     checker.body_is_valid CheckedOperations
 }
 
@@ -18022,7 +17769,6 @@ impl common::SymbolStore {
 
 struct AnalyzedFunction {
     checked_function:        common::Function
-    ordered_facts:           std::List[SemanticDependency]
     inferred_effect:         common::StackEffect
     operations:              std::List[common::Op]
     diagnostics:             error::Diagnostics
@@ -18064,7 +17810,6 @@ fn analyze_function_semantics_in_store
             .get_function
             .unwrap
             .clone
-        ordered_facts: checked.ordered_facts.clone checks.resolve_dependency_callables
         inferred_effect: checked.inferred_effect.clone
         operations: operations
         diagnostics: diagnostics
@@ -18092,7 +17837,6 @@ fn analyze_function_semantics_in_session_mode
     infer_parameters session.checks active_calls
     session.store function analyze_function_semantics_in_store = analysis
     FunctionSemantics {
-        ordered_facts: analysis.ordered_facts.clone
         inferred_effect: analysis.inferred_effect.clone
         operations: analysis.operations.clone
         diagnostics: analysis.diagnostics.clone
@@ -18122,14 +17866,13 @@ pub fn analyze_owned_root_semantics
     session:mut$SemanticSession
 -> FunctionSemantics {
     session checked_ops source_body::consume_source_body analyze_source_root_semantics = result
-    FunctionSemantics { ordered_facts: result.ordered_facts.clone inferred_effect: result.inferred_effect.clone operations: result.body.lower_operations diagnostics: result.diagnostics.clone return_callables: result.return_callables.clone checked_function: std::Option[common::Function]::None }
+    FunctionSemantics { inferred_effect: result.inferred_effect.clone operations: result.body.lower_operations diagnostics: result.diagnostics.clone return_callables: result.return_callables.clone checked_function: std::Option[common::Function]::None }
 }
 
 pub struct RootSemantics {
     pub body:             AnalysisBody
     pub inferred_effect:  common::StackEffect
     pub diagnostics:      error::Diagnostics
-    pub ordered_facts:    std::List[SemanticDependency]
     pub return_callables: std::List[std::Set[CallableTarget]]
 }
 
@@ -18151,7 +17894,6 @@ pub fn analyze_source_root_semantics
         checked_ops AnalysisBody::Rejected
     fi = body
     RootSemantics {
-        ordered_facts: checked.ordered_facts.clone session.checks.resolve_dependency_callables
         inferred_effect: checked.inferred_effect.clone
         body: body
         diagnostics: diagnostics

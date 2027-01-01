@@ -14,7 +14,7 @@ pub fn analyze_test_operation
     store:mut$common::SymbolStore
     function_opt:mut$std::Option[common::Function]
     receiver:mut$std::Option[common::Type]
-    operation:mut$common::OpValue
+    operation:$common::OpValue
 -> rules::SemanticFacts {
     std::Option[common::Type]::None = receiver_ref
     if receiver std::Option::Some(receiver_type) is then
@@ -658,11 +658,11 @@ pub fn test_fixed_stack_effects_are_canonical {
         .format test::assert_str_eq
 }
 
-pub fn test_dispatch_and_dependencies_are_canonical {
-    "dispatch_and_dependencies_are_canonical" test::test_start
+pub fn test_call_and_display_dispatch {
+    "call_and_display_dispatch" test::test_start
     error::Diagnostics::new = diagnostics
     diagnostics
-    "trait __casa_std__Display { fn to_str self:self -> __casa_std__String } struct Box { value: i64 } impl Box: __casa_std__Display { fn to_str self:Box -> __casa_std__String { self drop \"box\" } } fn callee -> Box { 1 Box } fn root -> str { callee print }"
+    "trait __casa_std__Display { fn to_str self:self -> __casa_std__String } struct Box { value: i64 } impl Box: __casa_std__Display { fn to_str self:Box -> __casa_std__String { self drop \"box\" } } fn callee -> Box { 1 Box } fn root { callee print }"
     helpers::parse_resolve_test_source = parsed
     diagnostics "source parses" helpers::assert_no_errors
     "root" parsed
@@ -675,17 +675,26 @@ pub fn test_dispatch_and_dependencies_are_canonical {
 
     "callee".to_str common::OpValue::FnCall std::Option[common::Type]::None root_function parsed.store
     analyze_test_operation = call_semantics
-    "call dependency" "callee" call_semantics.dependencies common::string_list_contains test::assert_true
+    "callee effect" "None -> Box" call_semantics
+        .into_stack_effect
+        .unwrap
+        .to_str test::assert_str_eq
 
     common::OpValue::Print box_receiver root_function parsed.store
-    analyze_test_operation = print_semantics
-    "print trait dependency" common::STD_DISPLAY_TRAIT print_semantics.dependencies common::string_list_contains test::assert_true
-    "print method dependency" "Box::__casa_std__Display::to_str" print_semantics.dependencies common::string_list_contains test::assert_true
-    "print resolves through method" print_semantics.method.is_some test::assert_true
+    analyze_test_operation
+        .into_method
+        .unwrap
+        .dispatch match
+        rules::MethodDispatch::Function(name std::Option::Some(owner)) => {
+            "display target" "Box::__casa_std__Display::to_str" name test::assert_str_eq
+            "display trait" common::STD_DISPLAY_TRAIT owner.format test::assert_str_eq
+        }
+        _ => "expected the Display implementation" false test::assert_true
+    end
 }
 
-pub fn test_method_kinds_share_targets_and_dependencies {
-    "method_kinds_share_targets_and_dependencies" test::test_start
+pub fn test_method_dispatch_targets {
+    "method_dispatch_targets" test::test_start
     error::Diagnostics::new = diagnostics
     diagnostics
     "trait Step { fn base self:self -> i64 fn bumped self:self -> i64 { self .base 1 + } } struct Box { value: i64 } impl Box: Step { fn base self:Box -> i64 { self Box::value } } fn bounded[T: Step] value:T -> i64 { value .base } fn root -> i64 { 1 Box .bumped }"
@@ -703,70 +712,56 @@ pub fn test_method_kinds_share_targets_and_dependencies {
         .clone std::Option::Some = bounded
 
     "value".to_str common::OpValue::MethodCall "Box" common::parse_type_str std::Option::Some root parsed.store
-    analyze_test_operation = inherent
-    "inherent methods have no trait owner"
-    inherent
-        .method
-        .clone
-        .unwrap
-        .dispatch rules::MethodDispatch::Function(_ std::Option::None) is test::assert_true
-    "only the getter is required" 1 inherent.dependencies.length test::assert_eq
-
-    "base".to_str common::OpValue::MethodCall "Box" common::parse_type_str std::Option::Some root parsed.store
-    analyze_test_operation = direct
-    "direct method fact" direct.method.is_some test::assert_true
-    direct
-        .method
-        .clone
+    analyze_test_operation
+        .into_method
         .unwrap
         .dispatch match
-        rules::MethodDispatch::Function(name std::Option::Some(owner)) => {
-            "direct target" "Box::Step::base" name test::assert_str_eq
-            "direct trait owner" "Step" owner.format test::assert_str_eq
-        }
-        _ => "expected a concrete trait implementation" false test::assert_true
+        rules::MethodDispatch::Function(name std::Option::None) => "getter" "Box::value" name test::assert_str_eq
+        _ => "expected an inherent getter" false test::assert_true
     end
-    "direct trait dependency" "Step" direct.dependencies common::string_list_contains test::assert_true
-    "direct dependency" "Box::Step::base" direct.dependencies common::string_list_contains test::assert_true
 
     common::empty_stack_effect
     "Step" common::parse_type_str std::Option::Some
     "Box" common::parse_type_str
     "base".to_str
-    common::DeferredTraitCall::new common::OpValue::TraitMethodCall
-    "Box" common::parse_type_str std::Option::Some root parsed.store
-    analyze_test_operation = qualified_deferred
-    "deferred trait dependency" "Step" qualified_deferred.dependencies common::string_list_contains test::assert_true
-    "deferred method dependency"
-    "Box::Step::base" qualified_deferred.dependencies common::string_list_contains
-    test::assert_true
+    common::DeferredTraitCall::new = call
+    "base".to_str common::OpValue::MethodCall = direct
+    call.clone common::OpValue::TraitMethodCall = deferred
+    call common::OpValue::TraitMethodRef = reference
+    for operation in [direct, deferred, reference].iter do
+        operation "Box" common::parse_type_str std::Option::Some root parsed.store
+        analyze_test_operation
+            .into_method
+            .unwrap
+            .dispatch match
+            rules::MethodDispatch::Function(name std::Option::Some(owner)) => {
+                "implementation target" "Box::Step::base" name test::assert_str_eq
+                "trait owner" "Step" owner.format test::assert_str_eq
+            }
+            _ => "expected a concrete trait implementation" false test::assert_true
+        end
+    done
 
     "bumped".to_str common::OpValue::MethodCall "Box" common::parse_type_str std::Option::Some root parsed.store
-    analyze_test_operation = default_method
-    "default method fact" default_method.method.is_some test::assert_true
-    "default method kind"
-    default_method
-        .method
-        .clone
+    analyze_test_operation
+        .into_method
         .unwrap
-        .dispatch rules::MethodDispatch::DefaultMethod is
-    test::assert_true
-    "default trait dependency" "Step" default_method.dependencies common::string_list_contains test::assert_true
-    "default implementation dependency"
-    "Box::Step::base" default_method.dependencies common::string_list_contains
-    test::assert_true
+        .dispatch match
+        rules::MethodDispatch::DefaultMethod(target) => {
+            "default method" "bumped" target.method_name test::assert_str_eq
+            "declaring trait" "Step" target.trait_type.format test::assert_str_eq
+        }
+        _ => "expected the trait default" false test::assert_true
+    end
 
     "base".to_str common::OpValue::MethodCall "T".to_str common::Type::TypeVar std::Option::Some bounded parsed.store
-    analyze_test_operation = bound_method
-    "bound method fact" bound_method.method.is_some test::assert_true
-    "bound method kind"
-    bound_method
-        .method
-        .clone
+    analyze_test_operation
+        .into_method
         .unwrap
-        .dispatch rules::MethodDispatch::TraitBound is
-    test::assert_true
-    "bound trait dependency" "Step" bound_method.dependencies common::string_list_contains test::assert_true
+        .dispatch match
+        rules::MethodDispatch::TraitBound(owner) => "bound trait" "Step" owner.format test::assert_str_eq
+        _ => "expected a trait bound" false test::assert_true
+    end
 }
 
 fn test_array_index_dispatch {
@@ -801,7 +796,7 @@ pub fn test_function_semantics_own_control_flow_and_bindings {
     "function_semantics_own_control_flow_and_bindings" test::test_start
     error::Diagnostics::new = diagnostics
     diagnostics
-    "fn helper value:i64 -> i64 { value } impl i64 { fn picked self:i64 -> i64 { self } } fn root -> i64 { true if then 1 = value value helper .picked else 0 fi }"
+    "fn helper value:i64 -> i64 { value } impl i64 { fn picked self:i64 -> i64 { self } } fn root -> i64 { if true then 1 = value value helper .picked else 0 fi }"
     helpers::parse_resolve_test_source = parsed
     diagnostics "source parses" helpers::assert_no_errors
     "root" parsed
@@ -809,30 +804,36 @@ pub fn test_function_semantics_own_control_flow_and_bindings {
         .get_function
         .unwrap
         .clone = root
-    parsed.source_bodies parsed.store root semantics::analyze_function_semantics = semantics
-    "call dependency" "helper" semantics.has_symbol_dependency test::assert_true
-    "assignment preserves receiver"
-    "i64::picked" semantics.has_symbol_dependency
-    test::assert_true
-    "function effect" "None -> i64" semantics.inferred_effect.to_str test::assert_str_eq
+    parsed.source_bodies parsed.store root semantics::analyze_function_semantics = analysis
+    analysis.diagnostics "function checks" helpers::assert_no_errors
+    std::List[std::String]::new = targets
+    for operation in analysis.operations.iter do
+        if operation.value common::OpValue::FnCall(name) is then
+            name.clone targets.push
+        fi
+    done
+    "calls in source order" "helper i64::picked" " " targets.join_strings test::assert_str_eq
+    "function effect" "None -> i64" analysis.inferred_effect.to_str test::assert_str_eq
 }
 
-pub fn test_checked_method_reference_dependencies {
-    "checked_method_reference_dependencies" test::test_start
+pub fn test_checked_method_reference_target {
+    "checked_method_reference_target" test::test_start
     error::Diagnostics::new = diagnostics
-    diagnostics "impl i64 { fn picked self:i64 -> i64 { self } }"
+    diagnostics "impl i64 { fn picked self:i64 -> i64 { self } } fn reference -> fn[i64 -> i64] { &i64::picked }"
     helpers::parse_resolve_test_source = parsed
-    std::List[common::Op]::new = reference_ops
-    common::empty_location "reference_root".to_str
-    common::Function::new = root
-    common::empty_stack_effect std::Option[common::Type]::None common::make_i64_type "picked".to_str
-    common::DeferredTraitCall::new common::OpValue::TraitMethodRef
-    common::empty_location swap common::Op::new reference_ops.push
-    common::empty_location common::OpValue::Drop common::Op::new reference_ops.push
-    reference_ops source_body::consume_source_body root.name.clone parsed.source_bodies.set
-    parsed.source_bodies parsed.store root semantics::analyze_function_semantics = checked
-    checked.diagnostics "method reference checks" helpers::assert_no_errors
-    "selected method is a dependency" "i64::picked" checked.has_symbol_dependency test::assert_true
+    diagnostics "reference parses" helpers::assert_no_errors
+    "reference" parsed
+        .store
+        .get_function
+        .unwrap = function
+    parsed.source_bodies parsed.store function semantics::analyze_declared_function_semantics = analysis
+    analysis.diagnostics "method reference checks" helpers::assert_no_errors
+    0 analysis
+        .return_callables
+        .get
+        .unwrap = targets
+    "selected method" "i64::picked".to_str semantics::CallableTarget::Function targets.has test::assert_true
+    "only the selected method" 1 targets.length test::assert_eq
 }
 
 pub fn test_generic_callable_body_checked_once {
@@ -1037,6 +1038,7 @@ fn test_forwarded_callable_positions {
         example in [
             "fn forward callback:fn[-> i64] -> fn[-> i64] { callback } fn probe -> fn[-> i64] { &answer forward }",
             "fn forward fn[-> i64] -> fn[-> i64] { = callback callback } fn probe -> fn[-> i64] { &answer forward }",
+            "fn forward fn[-> i64] fn[-> i64] -> fn[-> i64] { = first drop first exec drop first } fn probe -> fn[-> i64] { &other &answer forward }",
             "fn forward fn[-> i64] fn[-> i64] -> fn[-> i64] { drop = second second } fn probe -> fn[-> i64] { &answer &other forward }",
             "fn forward bool fn[-> i64] -> fn[-> i64] { drop = second second } fn probe -> fn[-> i64] { &answer true &forward exec }",
             "fn pass cb:fn[-> i64] -> fn[-> i64] { cb } fn forward fn[-> i64] -> fn[-> i64] { pass } fn probe -> fn[-> i64] { &answer forward }",
@@ -1196,34 +1198,6 @@ pub fn test_independent_recursive_callable_groups_settle {
     done
 }
 
-pub fn test_pending_recursive_callable_execution_is_checked {
-    "pending_recursive_callable_execution_is_checked" test::test_start
-    error::Diagnostics::new = diagnostics
-    diagnostics
-    "fn answer -> i64 { 42 } fn left stop:bool -> fn[-> i64] { if stop then &answer else true right exec drop &answer fi } fn right stop:bool -> fn[-> i64] { stop left } true left exec drop"
-    helpers::typecheck_test_source = checked
-    checked.get_diagnostics "pending execution settles before publication" helpers::assert_no_errors
-    "settled execution produces a checked program" checked.into_checked_program.is_ok test::assert_true
-    error::Diagnostics::new = direct_diagnostics
-    direct_diagnostics
-    "fn answer -> i64 { 42 } fn left stop:bool -> fn[-> i64] { if stop then &answer else true right exec drop &answer fi } fn right stop:bool -> fn[-> i64] { stop left }"
-    helpers::parse_resolve_test_source = parsed
-    "left" parsed
-        .store
-        .get_function
-        .unwrap = function
-    parsed.source_bodies parsed.store function semantics::analyze_declared_function_semantics = analysis
-    false = executed_target
-    for fact in analysis.ordered_facts.iter do
-        if fact semantics::SemanticDependency::Call(name) is then
-            if name.as_str "answer" == then
-                true = executed_target
-            fi
-        fi
-    done
-    "completed execution publishes its target dependency" executed_target test::assert_true
-}
-
 pub fn test_pending_recursive_execution_composes {
     "pending_recursive_execution_composes" test::test_start
     for
@@ -1329,31 +1303,6 @@ pub fn test_pending_execution_keeps_independent_errors {
     checked.get_diagnostics "independent arithmetic error survives settlement"
     "bool" helpers::assert_error_contains
     "invalid component cannot commit" checked.into_checked_program.is_error test::assert_true
-}
-
-pub fn test_unnamed_callable_argument_position {
-    "unnamed_callable_argument_position" test::test_start
-    error::Diagnostics::new = diagnostics
-    diagnostics
-    "fn late -> i64 { 1 } fn apply fn[-> i64] -> i64 { = callback callback exec } fn root -> i64 { &late apply }"
-    helpers::parse_resolve_test_source = parsed
-    diagnostics "source parses" helpers::assert_no_errors
-    "root" parsed
-        .store
-        .get_function
-        .unwrap = root
-    parsed.source_bodies parsed.store root semantics::analyze_function_semantics = analysis
-    false = found_binding
-    for fact in analysis.ordered_facts.iter do
-        if fact semantics::SemanticDependency::BoundCall(call) is then
-            if "apply" call.function_name.as_str == then
-                if 0 call.argument_callables.get std::Option::Some(callables) is then
-                    "late".to_str semantics::CallableTarget::Function callables.has = found_binding
-                fi
-            fi
-        fi
-    done
-    "the first input retains its target" found_binding test::assert_true
 }
 
 fn assert_scoped_binding_type fact:$common::BindingFact {
@@ -1677,12 +1626,12 @@ pub fn run_tests {
     test_pattern_bindings_follow_subject_capability
     test_fixed_operation_signature_metadata
     test_fixed_stack_effects_are_canonical
-    test_dispatch_and_dependencies_are_canonical
-    test_method_kinds_share_targets_and_dependencies
+    test_call_and_display_dispatch
+    test_method_dispatch_targets
     test_array_index_dispatch
     test_exec_mutable_arguments
     test_function_semantics_own_control_flow_and_bindings
-    test_checked_method_reference_dependencies
+    test_checked_method_reference_target
     test_generic_callable_body_checked_once
     test_stack_join_diagnostics
     test_declared_stack_effects
@@ -1697,14 +1646,12 @@ pub fn run_tests {
     test_recursive_callable_summaries_union_returns
     test_recursive_callable_completion_preserves_checked_bodies
     test_independent_recursive_callable_groups_settle
-    test_pending_recursive_callable_execution_is_checked
     test_pending_recursive_execution_composes
     test_pending_recursive_execution_rechecks_ownership
     test_pending_execution_returns_grow_to_fixed_point
     test_pending_execution_keeps_independent_errors
     test_recursive_callable_references_survive_publication
     test_execution_discovers_recursive_component_members
-    test_unnamed_callable_argument_position
     test_checked_scoped_binding_types
     test_temporary_storage_and_source_bindings
     test_temporary_loan_diagnostics
