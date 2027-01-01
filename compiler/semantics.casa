@@ -19,6 +19,12 @@ struct TypedStack {
     values: std::List[TypedValue]
 }
 
+# Unifying two symbolic types can select the second operand.
+enum StackJoinOrder {
+    AccumulatedFirst
+    IncomingFirst
+}
+
 enum LiteralKind derives std::Copy std::Eq {
     Integer
     Numeric
@@ -2135,8 +2141,7 @@ impl TypedStack {
         done
     }
 
-    # Pure stack comparison on the types slice (origins are not compared).
-    pub fn equals self:$TypedStack other:$TypedStack -> bool {
+    fn same_capabilities self:$TypedStack other:$TypedStack -> bool {
         if self.values.length other.values.length != then
             false return
         fi
@@ -2156,10 +2161,40 @@ impl TypedStack {
                 false return
             fi
         done
-        self.get_types other.get_types stacks_equal
+        true
     }
 
-    pub fn merge_literals self:mut$TypedStack candidate:$TypedStack {
+    fn equals self:$TypedStack other:$TypedStack -> bool {
+        other self.same_capabilities self.get_types other.get_types stacks_equal &&
+    }
+
+    # Validate the whole stack before changing any accumulated facts.
+    fn join
+        self:mut$TypedStack
+        candidate:$TypedStack
+        store:mut$common::SymbolStore
+        order:StackJoinOrder
+    -> bool {
+        if candidate self.same_capabilities ! then
+            false return
+        fi
+        self.get_types = accumulated
+        candidate.get_types = incoming
+        if incoming accumulated stacks_equal ! then
+            order match
+                StackJoinOrder::AccumulatedFirst => store incoming accumulated stacks_compatible
+                StackJoinOrder::IncomingFirst => store accumulated incoming stacks_compatible
+            end = unified
+            if unified.is_empty then
+                false return
+            fi
+            unified self.set_types
+        fi
+        candidate self.merge_facts
+        true
+    }
+
+    fn merge_facts self:mut$TypedStack candidate:$TypedStack {
         for index in self.values.length 0 std::Range::new do
             index self
                 .values
@@ -2202,37 +2237,6 @@ impl TypedStack {
                 false = value.is_literal_constant
             fi
         done
-    }
-
-    # Produce unified types and retain literal origins from both stacks.
-    pub fn unify_types
-        self:mut$TypedStack
-        candidate:$TypedStack
-        store:mut$common::SymbolStore
-    -> std::List[common::Type] {
-        if self.values.length candidate.values.length == then
-            for index in self.values.length 0 std::Range::new do
-                if
-                    index self
-                        .values
-                        .get
-                        .unwrap
-                        .capability
-                    index candidate
-                        .values
-                        .get
-                        .unwrap
-                        .capability !=
-                then
-                    std::List[common::Type]::new return
-                fi
-            done
-        fi
-        store self.get_types candidate.get_types stacks_compatible = unified
-        if unified.length self.values.length == then
-            candidate self.merge_literals
-        fi
-        unified
     }
 }
 
@@ -11235,35 +11239,32 @@ impl TypeChecker {
 
 # Check if/elif/else/fi blocks
 impl TypeChecker {
-    pub fn merge_if_branch_stack self:mut$TypeChecker op:mut$common::Op if_ctx:mut$IfContext {
+    fn merge_branch_stack
+        self:mut$TypeChecker
+        before:$TypedStack
+        after:mut$TypedStack
+        has_continuing_branch:bool
+    -> bool {
+        true = compatible
+        if self.path_continues then
+            if has_continuing_branch then
+                StackJoinOrder::AccumulatedFirst self.store self.stack after.join = compatible
+                if compatible then
+                    after.mark_literals_runtime
+                fi
+            else
+                self.stack after.restore
+            fi
+        fi
+        before self.stack.restore
+        compatible
+    }
+
+    fn merge_if_branch_stack self:mut$TypeChecker op:$common::Op if_ctx:mut$IfContext {
         op.location.clone if_ctx IfContext::set_current_branch_location
-        if_ctx.before = if_before: mut$TypedStack
-        if_ctx.after = if_after: mut$TypedStack
-        if self.path_continues ! then
-            if_before self.stack.restore
-            return
-        fi
-        if if_ctx.has_continuing_branch ! then
-            self.stack if_after.restore
-            if_before self.stack.restore
-            return
-        fi
-        if if_after self.stack.equals then
-            self.stack if_after.merge_literals
-            if_after.mark_literals_runtime
-            if_before self.stack.restore
-            return
-        fi
-        self.store if_after self.stack.unify_types = unified
-        if 0 unified.length != then
-            self.stack if_after.merge_literals
-            if_after.mark_literals_runtime
-            unified if_after.set_types
-            if_before self.stack.restore
-        else
+        if if_ctx.has_continuing_branch if_ctx.after if_ctx.before self.merge_branch_stack ! then
             op.location "Branches have incompatible stack effects"
             common::ErrorKind::StackMismatch self.diagnostics.record_error
-            if_before self.stack.restore
         fi
     }
 
@@ -11537,16 +11538,9 @@ impl TypeChecker {
         fi
         context.before self.materialize_branch_results
         if context.has_exit then
-            if context.after self.stack.equals then
-                self.stack context.after.merge_literals
-            else
-                self.store self.stack context.after.unify_types = unified
-                if unified.is_empty then
-                    op.location "Loop exits have incompatible stack effects"
-                    common::ErrorKind::StackMismatch self.diagnostics.record_error
-                else
-                    unified context.after.set_types
-                fi
+            if StackJoinOrder::IncomingFirst self.store self.stack context.after.join ! then
+                op.location "Loop exits have incompatible stack effects"
+                common::ErrorKind::StackMismatch self.diagnostics.record_error
             fi
         else
             self.stack context.after.restore
@@ -13041,25 +13035,14 @@ impl TypeChecker {
             true = self.returns.has_types
             return
         fi
-        if self.returns.types self.stack.equals then
-            self.stack self
+        if
+            StackJoinOrder::IncomingFirst self.store self.stack self
                 .returns
                 .types
-                .merge_literals
-        else
-            self.store self.stack self
-                .returns
-                .types
-                .unify_types = unified
-            if unified.is_empty then
-                self.current_location "Returning paths have incompatible stack effects"
-                common::ErrorKind::StackMismatch self.diagnostics.record_error
-            else
-                unified self
-                    .returns
-                    .types
-                    .set_types
-            fi
+                .join !
+        then
+            self.current_location "Returning paths have incompatible stack effects"
+            common::ErrorKind::StackMismatch self.diagnostics.record_error
         fi
     }
 
@@ -14062,36 +14045,11 @@ impl TypeChecker {
         row rows.push
     }
 
-    # unify_arm_stacks — reconcile the stack effect of the arm just finished
-    # against the arm template recorded on the MatchContext. Runs only when a
-    # prior arm has already executed (condition_present).
-    fn unify_arm_stacks self:mut$TypeChecker match_ctx:mut$MatchContext op:mut$common::Op {
-        match_ctx.before = match_before: mut$TypedStack
-        match_ctx.after = match_after: mut$TypedStack
-        if self.path_continues ! then
-            match_before self.stack.restore
-            return
+    fn merge_arm_stack self:mut$TypeChecker match_ctx:mut$MatchContext op:$common::Op {
+        if match_ctx.has_continuing_arm match_ctx.after match_ctx.before self.merge_branch_stack ! then
+            op.location "Match arms have incompatible stack effects"
+            common::ErrorKind::StackMismatch self.diagnostics.record_error
         fi
-        if match_ctx.has_continuing_arm ! then
-            self.stack match_after.restore
-            match_before self.stack.restore
-            return
-        fi
-        if match_after self.stack.equals then
-            self.stack match_after.merge_literals
-            match_after.mark_literals_runtime
-            match_before self.stack.restore
-            return
-        fi
-        self.store match_after self.stack.unify_types = unified
-        if 0 unified.length != then
-            self.stack match_after.merge_literals
-            match_after.mark_literals_runtime
-            unified match_after.set_types
-        else
-            op.location "Match arms have incompatible stack effects" common::ErrorKind::StackMismatch self.diagnostics.record_error
-        fi
-        match_before self.stack.restore
     }
 }
 
@@ -14502,7 +14460,7 @@ impl TypeChecker {
                     .span
                     .offset std::Option::Some op match_ctx.before self.complete_branch
                 match_ctx.flow_after self.merge_current_ownership_flow
-                op match_ctx self.unify_arm_stacks
+                op match_ctx self.merge_arm_stack
                 if self.path_continues then
                     true = match_ctx.has_continuing_arm
                 fi
@@ -14855,7 +14813,7 @@ impl TypeChecker {
         fi
         match_ctx.flow_after self.merge_current_ownership_flow
         if match_ctx.condition_present then
-            op match_ctx self.unify_arm_stacks
+            op match_ctx self.merge_arm_stack
         fi
         if self.path_continues then
             true = match_ctx.has_continuing_arm
